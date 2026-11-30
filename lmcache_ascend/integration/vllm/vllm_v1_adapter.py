@@ -13,7 +13,7 @@ from lmcache.integration.vllm.vllm_v1_adapter import (
 )
 from lmcache.integration.vllm.preemption_checkpoint import CheckpointResult, CheckpointRestoreMiss
 from lmcache.logging import init_logger
-from lmcache.v1.cache_engine import LayerwiseStoreResult
+from lmcache.v1.cache_engine import LayerwiseStoreResult, LMCacheEngine
 from lmcache.v1.prefill_admission import PrefillAdmissionBudget
 from vllm.config import VllmConfig
 from vllm.distributed.kv_transfer.kv_connector.v1.base import (
@@ -211,6 +211,9 @@ class _LiveSourceReadyFence:
 class LMCacheAscendConnectorV1Impl(LMCacheConnectorV1Impl):
     supports_preemption_checkpoint = True
 
+    def _engine_supports_omitted_prefix_tokens_all_modes(self) -> bool:
+        return hasattr(LMCacheEngine, "_process_tokens_with_precomputed_hashes")
+
     def _record_dsa_cold_dense_load_readiness(
         self, state, readiness=None, additional_owners=()
     ):
@@ -269,6 +272,13 @@ class LMCacheAscendConnectorV1Impl(LMCacheConnectorV1Impl):
                 else {}
             ),
         )
+        if role == KVConnectorRole.WORKER and getattr(self, "_dsa_dcp_size", None):
+            from vllm.distributed.parallel_state import get_tp_group
+            from lmcache_ascend.v1.dcp_write_group import DcpWriteGroup
+
+            self.lmcache_engine.dcp_write_group = DcpWriteGroup(
+                get_tp_group(), float(self.config.blocking_timeout_secs),
+            )
         checkpoint_worker = getattr(self.lmcache_engine, "checkpoint_worker", None)
         if checkpoint_worker is not None:
             checkpoint_worker.configure_capacity(self._decode_window_save_window_size, self._lmcache_chunk_size)
@@ -338,11 +348,12 @@ class LMCacheAscendConnectorV1Impl(LMCacheConnectorV1Impl):
 
         if self._direct_store_requested and self._force_layerwise_prefill_store:
             logger.warning(
-                "[PREFILL_STORE_FALLBACK] Layerwise prefill reuses two KV banks; "
+                "[PREFILL_STORE_FALLBACK] Layerwise prefill reuses %d KV banks; "
                 "ignoring all-layer NPU direct-store/RemoteFill source reads. "
                 "Using per-layer NPU-to-CPU saves before bank reuse and "
                 "persistent remote publication. RemoteFill can send the "
-                "completed CPU pages concurrently with Mooncake persistence."
+                "completed CPU pages concurrently with Mooncake persistence.",
+                self._layerwise_prefill_bank_count,
             )
         if self._direct_store_requested and not self._force_layerwise_prefill_store:
             extra = self.config.extra_config or {}
@@ -375,6 +386,7 @@ class LMCacheAscendConnectorV1Impl(LMCacheConnectorV1Impl):
             and self.store_async
             and not self._direct_store_requested
             and not self._force_layerwise_prefill_store
+            and not getattr(self, "_dsa_dcp_size", None)
         ):
             raise ValueError(
                 "Layerwise storing is not supported with async store"
@@ -463,7 +475,12 @@ class LMCacheAscendConnectorV1Impl(LMCacheConnectorV1Impl):
 
     def wait_for_save(self) -> None:
         """Seal timing events after all ordinary bank submissions, without a fence."""
-        super().wait_for_save()
+        try:
+            super().wait_for_save()
+        finally:
+            step_fb = getattr(self, "_step_recompute_fallback_req_ids", None)
+            if isinstance(step_fb, set):
+                step_fb.clear()
 
     def capture_live_source_event_handoff(
         self,
@@ -508,9 +525,13 @@ class LMCacheAscendConnectorV1Impl(LMCacheConnectorV1Impl):
         return True
 
     def _direct_prefill_requests(self) -> Optional[list[ReqMeta]]:
+        # Receiver engines disable direct publication. Keep their local prefill
+        # on the layerwise writer so both groups become a prepared CPU source.
+        # Use the role on all TP ranks; passive sender engines are also disabled.
         if (
             getattr(self, "_force_layerwise_prefill_store", False)
             or not getattr(self, "_direct_store_requested", False)
+            or getattr(self.config, "pd_role", None) == "receiver"
             or self.kv_role == "kv_consumer"
             or self.lmcache_engine is None
             or self._parent._connector_metadata is None
@@ -555,6 +576,7 @@ class LMCacheAscendConnectorV1Impl(LMCacheConnectorV1Impl):
         )
         if (
             (self._direct_store_requested or self._force_layerwise_prefill_store)
+            and not getattr(self, "_dsa_dcp_size", None)
             and completed
             and result is not None
             and result.committed_end > 0
@@ -673,6 +695,10 @@ class LMCacheAscendConnectorV1Impl(LMCacheConnectorV1Impl):
         **kwargs: Any,
     ) -> None:
         """Use one direct page submission after all required layers are ready."""
+        if getattr(self, "_dsa_dcp_size", None):
+            # The cooperative writer joins all layers/ranks at wait_for_save.
+            # DCP decoder caches have no rotating P banks to overwrite here.
+            return
         requests = self._direct_prefill_requests()
         if requests is None:
             super().save_kv_layer(layer_name, kv_layer, attn_metadata, **kwargs)
@@ -837,13 +863,21 @@ class LMCacheAscendConnectorV1Impl(LMCacheConnectorV1Impl):
         finalized_live_sources = getattr(
             self, "_finalized_live_source_submissions", set()
         )
-        requests = [
-            request
-            for request in requests
-            if request.req_id not in self._unfenced_live_stores
-            and request.req_id not in live_source_ready_fences
-            and request.req_id not in finalized_live_sources
-        ]
+        sync_fb = getattr(self, "_sync_recompute_fallback_from_engine", None)
+        if callable(sync_fb):
+            sync_fb()
+        kept_requests: list[ReqMeta] = []
+        for request in requests:
+            if self._is_fallback_req_id(request.req_id):
+                self._cleanup_fallback_direct_requests((request.req_id,))
+                continue
+            if (
+                request.req_id not in self._unfenced_live_stores
+                and request.req_id not in live_source_ready_fences
+                and request.req_id not in finalized_live_sources
+            ):
+                kept_requests.append(request)
+        requests = kept_requests
         if not requests:
             return
         if not finish_batch and getattr(
@@ -1011,6 +1045,8 @@ class LMCacheAscendConnectorV1Impl(LMCacheConnectorV1Impl):
                     # the request-matched forward-context handoff is adopted.
                     # Only _finish_save_batch owns that final causal boundary.
                     direct_final = direct_final and finish_batch
+                pre_hashes = getattr(request, "prefill_chunk_hashes", None)
+                pre_offsets = getattr(request, "prefill_chunk_offsets", None)
                 self.lmcache_engine.store_direct_prefill(
                     request.req_id,
                     request.token_ids,
@@ -1026,6 +1062,14 @@ class LMCacheAscendConnectorV1Impl(LMCacheConnectorV1Impl):
                     source_ready_event=source_ready_event,
                     source_ready_event_source=source_ready_event_source,
                     source_ready_events=source_ready_events,
+                    **(
+                        {
+                            "prefill_chunk_hashes": pre_hashes,
+                            "prefill_chunk_offsets": pre_offsets,
+                        }
+                        if pre_hashes and pre_offsets
+                        else {}
+                    ),
                     prefix_slot_mappings=(
                         {
                             group: (
@@ -1096,11 +1140,18 @@ class LMCacheAscendConnectorV1Impl(LMCacheConnectorV1Impl):
             and now - self._prefill_admission_report_time < 0.25
         ):
             return (dict(previous, retired=()),)
+        unretired_sel_ids: frozenset[str] = frozenset()
         if retired:
             # This is the existing nonblocking readiness query, not a new
             # synchronization. Idle control steps must retire completed owners
             # even when there is no subsequent model batch to trigger cleanup.
             self._drain_dense_load_retirements()
+            selected_src = getattr(self, "selected_kv_source", None)
+            unretired_sel_fn = getattr(
+                selected_src, "unretired_selected_request_ids", None
+            )
+            if callable(unretired_sel_fn):
+                unretired_sel_ids = frozenset(unretired_sel_fn())
         engine = self.lmcache_engine
         metadata = engine.metadata
         rank = metadata.worker_id
@@ -1117,27 +1168,30 @@ class LMCacheAscendConnectorV1Impl(LMCacheConnectorV1Impl):
                     "Layerwise prefill admission requires LocalCPUBackend"
                 )
             pool = backend.get_prefill_admission_capacity()
-            # Include alignment for the ordinary per-layer allocation fallback,
-            # not only the smaller alignment overhead of merged pages.
-            allocator = backend.get_memory_allocator()
-            alignment = int(getattr(allocator, "align_bytes", 4096))
-            shapes, dtypes = metadata.get_shapes(), metadata.get_dtypes()
-            layer_counts = metadata.runtime_kv_group_layer_counts
-            if layer_counts is None:
-                raise RuntimeError(
-                    "Layerwise prefill admission requires resolved KV groups"
+            if "page_bytes" in pool:
+                page_bytes = pool["page_bytes"]
+            else:
+                # Include alignment for the ordinary per-layer allocation fallback,
+                # not only the smaller alignment overhead of merged pages.
+                allocator = backend.get_memory_allocator()
+                alignment = int(getattr(allocator, "align_bytes", 4096))
+                shapes, dtypes = metadata.get_shapes(), metadata.get_dtypes()
+                layer_counts = metadata.runtime_kv_group_layer_counts
+                if layer_counts is None:
+                    raise RuntimeError(
+                        "Layerwise prefill admission requires resolved KV groups"
+                    )
+                page_bytes = sum(
+                    int(shape.numel()) * dtype.itemsize + alignment * layers
+                    for shape, dtype, layers in zip(
+                        shapes, dtypes, layer_counts, strict=True
+                    )
                 )
-            page_bytes = sum(
-                int(shape.numel()) * dtype.itemsize + alignment * layers
-                for shape, dtype, layers in zip(
-                    shapes, dtypes, layer_counts, strict=True
-                )
-            )
         coordinator = getattr(self, "_cold_load_coordinator", None)
         pending = {
             state.req_id
             for state in (getattr(coordinator, "retirements", None) or {}).values()
-        }
+        } | unretired_sel_ids
         completed = tuple(sorted(retired - pending))
         retired.difference_update(completed)
         report = dict(
@@ -1254,21 +1308,135 @@ class LMCacheAscendConnectorV1Impl(LMCacheConnectorV1Impl):
             "slot_mapping_npu": slot_mapping_npu,
         }
 
+    def _is_fallback_req_id(self, req_id: str) -> bool:
+        is_fb = getattr(self, "_is_recompute_fallback_request", None)
+        if callable(is_fb):
+            return bool(is_fb(req_id))
+        return req_id in (
+            getattr(self, "_step_recompute_fallback_req_ids", None) or ()
+        ) or req_id in (
+            getattr(self.lmcache_engine, "_recompute_fallback_req_ids", None)
+            or ()
+        )
+
+    def _cleanup_fallback_direct_requests(
+        self, req_ids: Iterable[str]
+    ) -> None:
+        fb_tuple = tuple(dict.fromkeys(req_ids))
+        if not fb_tuple:
+            return
+        unfenced = getattr(self, "_unfenced_live_stores", None)
+        ready_fences = getattr(self, "_live_source_ready_fences", None)
+        finalized_live = getattr(
+            self, "_finalized_live_source_submissions", None
+        )
+        for fb_id in fb_tuple:
+            if isinstance(unfenced, dict):
+                unfenced.pop(fb_id, None)
+            if isinstance(ready_fences, dict):
+                ready_fences.pop(fb_id, None)
+            if isinstance(finalized_live, set):
+                finalized_live.discard(fb_id)
+        self._forget_layerwise_store_results(fb_tuple)
+        eng = self.lmcache_engine
+        if eng is None:
+            return
+        discard_live = getattr(eng, "discard_live_source_descriptor", None)
+        if callable(discard_live):
+            for fb_id in fb_tuple:
+                discard_live(fb_id)
+        direct_states = getattr(eng, "_direct_store_states", None)
+        pending_reqs = getattr(eng, "_pending_store_reqs", None)
+        inflight_fb = tuple(
+            fb_id
+            for fb_id in fb_tuple
+            if (
+                isinstance(direct_states, dict)
+                and (st := direct_states.get(fb_id)) is not None
+                and (
+                    bool(getattr(st, "futures", None))
+                    or bool(getattr(st, "pending_keys", None))
+                    or getattr(st, "remote_fill", None) is not None
+                )
+            )
+            or (isinstance(pending_reqs, dict) and fb_id in pending_reqs)
+        )
+        if inflight_fb:
+            wait_pending = getattr(eng, "wait_for_pending_stores", None)
+            if callable(wait_pending):
+                wait_pending(inflight_fb)
+            else:
+                wait_direct = getattr(eng, "wait_for_direct_stores", None)
+                if callable(wait_direct):
+                    wait_direct(set(inflight_fb))
+        drop_direct = getattr(eng, "drop_direct_store_states", None)
+        if callable(drop_direct):
+            drop_direct(fb_tuple)
+
     def _finish_layerwise_prefill_batch(self) -> None:
         """Fence persistent saves without revisiting the reused NPU banks."""
         if self.kv_role == "kv_consumer" or self.lmcache_engine is None:
             return
+        sync_fb = getattr(self, "_sync_recompute_fallback_from_engine", None)
+        if callable(sync_fb):
+            sync_fb()
+        is_fb = getattr(self, "_is_fallback_req_id", None)
         metadata = self._parent._get_connector_metadata()
-        final_requests = tuple(
+        fallback_req_ids = (
+            {
+                request.req_id
+                for request in metadata.requests
+                if is_fb(request.req_id)
+            }
+            if callable(is_fb)
+            else set()
+        )
+        active_requests = tuple(
             request
             for request in metadata.requests
+            if request.req_id not in fallback_req_ids
+        )
+        final_requests = tuple(
+            request
+            for request in active_requests
             if request.is_last_prefill and not request.is_sparse_decode
         )
+        def _fill_metadata_cache(req):
+            state = self._worker_retrieve_state.get(req.req_id)
+            if state is not None and state.prefill_metadata_cache is not None:
+                return self._prefill_metadata_cache_for_request(req, state)
+            pre_hashes = getattr(req, "prefill_chunk_hashes", None)
+            pre_offsets = getattr(req, "prefill_chunk_offsets", None)
+            token_db = getattr(self.lmcache_engine, "token_database", None)
+            if pre_hashes and pre_offsets and token_db is not None:
+                from lmcache.v1.prefill_metadata import PrefillMetadataCache
+
+                cache = PrefillMetadataCache()
+                cache.seed_precomputed_hashes(
+                    token_db,
+                    pre_hashes,
+                    pre_offsets,
+                    request_configs=req.request_configs,
+                )
+                return cache
+            return None
+
+        batch_ok = False
         try:
             # Both groups' CPU pages now exist. Start the independent D-cache
             # fill BEFORE waiting for Mooncake puts, not after that barrier.
             self.lmcache_engine.submit_layerwise_prefill_fills(
-                request.req_id for request in metadata.requests
+                (request.req_id for request in active_requests),
+                request_metadata=(
+                    (
+                        request.req_id,
+                        request.token_ids,
+                        request.request_configs,
+                        lambda request=request: _fill_metadata_cache(request),
+                    )
+                    for request in active_requests
+                    if not request.is_sparse_decode
+                ),
             )
             self.lmcache_engine.poll_layerwise_prefill_puts(
                 final=bool(final_requests),
@@ -1277,15 +1445,72 @@ class LMCacheAscendConnectorV1Impl(LMCacheConnectorV1Impl):
             # Only legacy/non-page fallback puts land in this set. Normal
             # Mooncake CPU-page puts use the bounded asynchronous queue above.
             self.lmcache_engine.wait_for_pending_sync_stores()
-        except Exception:
-            raise
+            batch_ok = True
         finally:
-            completed = self._completed_layerwise_stores
+            completed = getattr(self, "_completed_layerwise_stores", {})
             self._completed_layerwise_stores = {}
-        pending = getattr(self, "_layerwise_local_store_results", None)
-        if pending is None:
-            pending = self._layerwise_local_store_results = {}
-        pending.update(completed)
+            prev_pending = getattr(self, "_layerwise_local_store_results", None)
+            if isinstance(prev_pending, dict) and prev_pending:
+                for key, res in completed.items():
+                    old_res = prev_pending.get(key)
+                    old_unv = int(
+                        getattr(old_res, "unverified_prefix_end", 0) or 0
+                    )
+                    if old_unv > int(
+                        getattr(res, "unverified_prefix_end", 0) or 0
+                    ):
+                        setattr(res, "unverified_prefix_end", old_unv)
+            pending = getattr(self, "_layerwise_local_store_results", None)
+            if pending is None:
+                pending = self._layerwise_local_store_results = {}
+            pending.update(completed)
+            if callable(is_fb):
+                fallback_req_ids.update(
+                    req_id for (req_id, _) in completed if is_fb(req_id)
+                )
+            if fallback_req_ids:
+                fb_tuple = tuple(sorted(fallback_req_ids))
+                poll_puts = getattr(
+                    self.lmcache_engine, "poll_layerwise_prefill_puts", None
+                )
+                try:
+                    if callable(poll_puts):
+                        poll_puts(final=True, req_ids=fb_tuple)
+                except Exception:
+                    if batch_ok:
+                        raise
+                finally:
+                    fill_srcs = getattr(
+                        self.lmcache_engine,
+                        "_layerwise_cpu_fill_sources",
+                        None,
+                    )
+                    rel_pages = getattr(
+                        self.lmcache_engine,
+                        "release_layerwise_prefill_pages",
+                        None,
+                    )
+                    for fb_id in fb_tuple:
+                        for grp in (0, 1):
+                            pending.pop((fb_id, grp), None)
+                        if isinstance(fill_srcs, dict):
+                            groups = fill_srcs.pop(fb_id, None)
+                            if isinstance(groups, dict):
+                                for entry in groups.values():
+                                    if (
+                                        isinstance(entry, tuple)
+                                        and len(entry) >= 2
+                                        and hasattr(entry[1], "release")
+                                    ):
+                                        entry[1].release()
+                    cleanup_fb = getattr(
+                        self, "_cleanup_fallback_direct_requests", None
+                    )
+                    if callable(cleanup_fb):
+                        cleanup_fb(fb_tuple)
+                    if callable(rel_pages):
+                        for fb_id in fb_tuple:
+                            rel_pages(fb_id)
         if not final_requests:
             return
         # Local completion is deliberately NOT adopted as persistent progress
@@ -1296,15 +1521,39 @@ class LMCacheAscendConnectorV1Impl(LMCacheConnectorV1Impl):
                 result = pending.pop((request.req_id, group), None)
                 if result is not None:
                     self.lmcache_engine.adopt_completed_layerwise_store(result)
+            pre_hashes = getattr(request, "prefill_chunk_hashes", None)
+            pre_offsets = getattr(request, "prefill_chunk_offsets", None)
             self.lmcache_engine.finish_layerwise_prefill_store(
                 request.req_id,
                 request.request_configs,
                 required_store_end=len(request.token_ids),
                 persistence_fenced=True,
                 tokens=request.token_ids,
+                **(
+                    {
+                        "prefill_chunk_hashes": pre_hashes,
+                        "prefill_chunk_offsets": pre_offsets,
+                    }
+                    if pre_hashes and pre_offsets
+                    else {}
+                ),
             )
 
+    def _wait_for_save_impl(self, save_context: dict[str, Any]) -> None:
+        if getattr(self, "_dsa_dcp_size", None):
+            from lmcache_ascend.v1.dcp_save import save_batch
+
+            save_batch(self, save_context)
+            return
+        super()._wait_for_save_impl(save_context)
+
     def _finish_save_batch(self, _save_context: dict[str, Any]) -> None:
+        if getattr(self, "_dsa_dcp_size", None):
+            if getattr(self.lmcache_engine, "_process_store_writes", None):
+                # Base wait_for_save must not mark its final fence complete or
+                # acknowledge HBM reuse after an uncertain cooperative capture.
+                raise RuntimeError("DCP save ownership remains unresolved")
+            return  # Cooperative captures/publication settled in the boundary above.
         if getattr(self, "_force_layerwise_prefill_store", False):
             self._finish_layerwise_prefill_batch()
             return
@@ -1344,12 +1593,19 @@ class LMCacheAscendConnectorV1Impl(LMCacheConnectorV1Impl):
             finally:
                 completed = self._completed_layerwise_stores
                 self._completed_layerwise_stores = {}
-            requests = self._direct_prefill_requests() or []
+            sync_fb = getattr(
+                self, "_sync_recompute_fallback_from_engine", None
+            )
+            if callable(sync_fb):
+                sync_fb()
+            all_requests = self._direct_prefill_requests() or []
             metadata = self._parent._get_connector_metadata()
             handoff = getattr(metadata, "_live_source_event_handoff", None)
             if hasattr(metadata, "_live_source_event_handoff"):
                 delattr(metadata, "_live_source_event_handoff")
-            expected_targets = self._producer_fence_handoff_targets(requests)
+            expected_targets = self._producer_fence_handoff_targets(
+                all_requests
+            )
             if (
                 expected_targets
                 and isinstance(handoff, tuple)
@@ -1364,6 +1620,23 @@ class LMCacheAscendConnectorV1Impl(LMCacheConnectorV1Impl):
                 # The request/frontier-matched event causally joins preceding
                 # cache writes on this forward stream, including callbacks.
                 source_ready_events = (source_ready_event,)
+            meta_requests = getattr(metadata, "requests", None) or ()
+            fallback_req_ids = {
+                req_id
+                for req_id in (
+                    [r.req_id for r in all_requests]
+                    + [r.req_id for r in meta_requests]
+                    + [rid for (rid, _) in completed]
+                )
+                if self._is_fallback_req_id(req_id)
+            }
+            if fallback_req_ids:
+                self._cleanup_fallback_direct_requests(
+                    sorted(fallback_req_ids)
+                )
+            requests = [
+                r for r in all_requests if r.req_id not in fallback_req_ids
+            ]
             request_ids = {request.req_id for request in requests}
             adopted_requests = set()
             for (req_id, _), result in completed.items():
@@ -1434,15 +1707,19 @@ class LMCacheAscendConnectorV1Impl(LMCacheConnectorV1Impl):
         )
 
     def _release_finished_worker_requests(self, req_ids: Iterable[str]) -> None:
-        if not getattr(self, "_force_layerwise_prefill_store", False):
+        force_store = bool(getattr(self, "_force_layerwise_prefill_store", False))
+        admission_on = bool(getattr(self, "_prefill_admission_enabled", False))
+        if not force_store and not admission_on:
             return super()._release_finished_worker_requests(req_ids)
         req_ids = tuple(req_ids)
-        if req_ids and getattr(self, "_force_layerwise_prefill_store", False):
+        if req_ids and force_store:
             # Cancellation may happen before the normal final-prefill fence.
-            self.lmcache_engine.poll_layerwise_prefill_puts(final=True, req_ids=req_ids)
+            self.lmcache_engine.poll_layerwise_prefill_puts(
+                final=True, req_ids=req_ids
+            )
             self._forget_layerwise_store_results(req_ids)
         super()._release_finished_worker_requests(req_ids)
-        if getattr(self, "_prefill_admission_enabled", False):
+        if admission_on:
             self._prefill_admission_retired.update(req_ids)
 
     def _forget_layerwise_store_results(self, req_ids: Iterable[str]) -> None:
@@ -1471,6 +1748,12 @@ class LMCacheAscendConnectorV1Impl(LMCacheConnectorV1Impl):
                                 request, self._direct_group_caches()
                             )
                         )
+                        pre_hashes = getattr(
+                            request, "prefill_chunk_hashes", None
+                        )
+                        pre_offsets = getattr(
+                            request, "prefill_chunk_offsets", None
+                        )
                         self.lmcache_engine.store_direct_prefill(
                             request.req_id,
                             request.token_ids,
@@ -1480,6 +1763,14 @@ class LMCacheAscendConnectorV1Impl(LMCacheConnectorV1Impl):
                             final=True,
                             slot_mapping_base=mapping_base,
                             accepted_store_end=len(request.token_ids),
+                            **(
+                                {
+                                    "prefill_chunk_hashes": pre_hashes,
+                                    "prefill_chunk_offsets": pre_offsets,
+                                }
+                                if pre_hashes and pre_offsets
+                                else {}
+                            ),
                         )
                     except Exception as error:
                         self._handle_save_request_error(request, error)
@@ -1715,7 +2006,8 @@ class LMCacheAscendConnectorV1Impl(LMCacheConnectorV1Impl):
         previous_latent_future: Any = None,
         live_state: Any = None,
     ) -> Any:
-        if not hasattr(plan["request"].load_spec, "checkpoint_generation"):
+        if (getattr(self.lmcache_engine, "storage_process", None) is not None
+                or not hasattr(plan["request"].load_spec, "checkpoint_generation")):
             state = super()._run_dsa_cold_compact_load(
                 plan,
                 npu_device_id,
@@ -1762,7 +2054,8 @@ class LMCacheAscendConnectorV1Impl(LMCacheConnectorV1Impl):
 
     def _run_dsa_cold_indexer_load(self, plan: Any, npu_device_id: Any) -> Any:
         request = plan["request"]
-        if not hasattr(request.load_spec, "checkpoint_generation"):
+        if (getattr(self.lmcache_engine, "storage_process", None) is not None
+                or not hasattr(request.load_spec, "checkpoint_generation")):
             return super()._run_dsa_cold_indexer_load(plan, npu_device_id)
         if self.config.pd_role is None:
             # Standalone keeps both groups in the ordinary shared-CPU path.
@@ -1835,10 +2128,24 @@ class LMCacheAscendConnectorV1Impl(LMCacheConnectorV1Impl):
         from types import MethodType
         from weakref import proxy
 
+        inst_start = self.__dict__.get("start_load_kv")
+        inst_meta = self.__dict__.get("build_connector_worker_meta")
+        inst_stores = self.lmcache_engine.__dict__.get("get_finished_stores")
         self._checkpoint_io_originals = (
-            type(self).start_load_kv,
-            type(self).build_connector_worker_meta,
-            type(self.lmcache_engine).get_finished_stores,
+            type(self).start_load_kv if inst_start is None else inst_start,
+            (
+                type(self).build_connector_worker_meta
+                if inst_meta is None
+                else inst_meta
+            ),
+            (
+                type(self.lmcache_engine).get_finished_stores
+                if inst_stores is None
+                else inst_stores
+            ),
+            inst_start is not None,
+            inst_meta is not None,
+            inst_stores is not None,
         )
         # Weak method receivers avoid new ownership cycles with Python GC off.
         receiver = proxy(self)
@@ -1846,7 +2153,9 @@ class LMCacheAscendConnectorV1Impl(LMCacheConnectorV1Impl):
         self.build_connector_worker_meta = MethodType(
             type(self)._checkpoint_worker_meta, receiver
         )
-        self.lmcache_engine.get_finished_stores = MethodType(type(self)._checkpoint_finished_stores, receiver)
+        self.lmcache_engine.get_finished_stores = MethodType(
+            type(self)._checkpoint_finished_stores, receiver
+        )
 
     def _checkpoint_start_load(self, forward_context: Any, **kwargs: Any) -> None:
         worker = self.lmcache_engine.checkpoint_worker
@@ -1857,15 +2166,30 @@ class LMCacheAscendConnectorV1Impl(LMCacheConnectorV1Impl):
             worker.release_restore(*release)
         for seal in metadata.preemption_seals:
             worker.seal(seal)
-        self._checkpoint_io_originals[0](self, forward_context, **kwargs)
+        orig_start, _, _, had_inst_start, _, _ = self._checkpoint_io_originals
+        if had_inst_start:
+            orig_start(forward_context, **kwargs)
+        else:
+            orig_start(self, forward_context, **kwargs)
 
     def _checkpoint_finished_stores(self, finished_req_ids: set) -> set:
         for req_id in finished_req_ids:
             self.lmcache_engine.checkpoint_worker.cancel(req_id)
-        return self._checkpoint_io_originals[2](self.lmcache_engine, finished_req_ids)
+        _, _, orig_stores, _, _, had_inst_stores = self._checkpoint_io_originals
+        if had_inst_stores:
+            return orig_stores(finished_req_ids)
+        return orig_stores(self.lmcache_engine, finished_req_ids)
 
     def _checkpoint_worker_meta(self) -> KVConnectorWorkerMetadata | None:
-        metadata = self._checkpoint_io_originals[1](self)
+        (
+            orig_start,
+            orig_meta,
+            orig_stores,
+            had_inst_start,
+            had_inst_meta,
+            had_inst_stores,
+        ) = self._checkpoint_io_originals
+        metadata = orig_meta() if had_inst_meta else orig_meta(self)
         worker = self.lmcache_engine.checkpoint_worker
         results = worker.poll()
         if results:
@@ -1876,11 +2200,27 @@ class LMCacheAscendConnectorV1Impl(LMCacheConnectorV1Impl):
                     metadata.descriptors, metadata.remote_fill_results, results,
                     prefill_admission=metadata.prefill_admission,
                 )
-        if not worker.jobs and not worker.restore_owners:
-            # Reveal the original class methods, rather than retaining bound
-            # instance methods/cycles when cyclic GC is disabled.
-            del self.start_load_kv, self.build_connector_worker_meta
-            del self.lmcache_engine.get_finished_stores
+        sources_drained = getattr(worker, "sources_drained", None)
+        if (
+            not worker.jobs
+            and not worker.restore_owners
+            and (sources_drained is None or sources_drained())
+        ):
+            # Reveal the original class methods (or restore pre-existing
+            # instance hooks), rather than retaining bound checkpoint methods
+            # when cyclic GC is disabled.
+            if had_inst_start:
+                self.start_load_kv = orig_start
+            else:
+                del self.start_load_kv
+            if had_inst_meta:
+                self.build_connector_worker_meta = orig_meta
+            else:
+                del self.build_connector_worker_meta
+            if had_inst_stores:
+                self.lmcache_engine.get_finished_stores = orig_stores
+            else:
+                del self.lmcache_engine.get_finished_stores
             del self._checkpoint_io_originals
         return metadata
 
@@ -1921,8 +2261,14 @@ class LMCacheAscendConnectorV1Impl(LMCacheConnectorV1Impl):
             and config.get_extra_config_value("save_only_first_rank", True)
             and not vllm_config.cache_config.enable_prefix_caching
             and load_mode_supported
-            and parallel.pipeline_parallel_size == parallel.prefill_context_parallel_size
-            == parallel.decode_context_parallel_size == 1
+            and parallel.pipeline_parallel_size == parallel.prefill_context_parallel_size == 1
+            and (parallel.decode_context_parallel_size == 1 or (
+                config.pd_role == "receiver" and config.decoder_storage_mode == "process"
+                and config.enable_async_loading and config.local_cpu
+                and config.shared_cpu_cache_strict
+                and parallel.decode_context_parallel_size == parallel.tensor_parallel_size
+                and parallel.decode_context_parallel_size in (2, 4, 8)
+            ))
             and (spec is None or (
                 spec.method in ("mtp", "deepseek_mtp") and spec.num_speculative_tokens == 1
                 and not spec.parallel_drafting and not spec.disable_padded_drafter_batch
@@ -1932,7 +2278,8 @@ class LMCacheAscendConnectorV1Impl(LMCacheConnectorV1Impl):
                 "decode_preemption_checkpoint requires the two-group shared-CPU "
                 "kv_both server with async stores, cold-compact loading, "
                 "persistent_direct_hbm on a receiver or CPU loading standalone, "
-                "PP/PCP/DCP=1 and ordinary or one-token padded MTP decoding"
+                "PP/PCP=1 with DCP=1 or cooperative DCP=TP process storage, "
+                "and ordinary or one-token padded MTP decoding"
             )
         if not callable(getattr(type(self._parent), "handle_preemptions_with_metadata", None)):
             raise ValueError("decode_preemption_checkpoint requires the dynamic LMCache checkpoint connector")
@@ -1946,5 +2293,8 @@ class LMCacheAscendConnectorV1Impl(LMCacheConnectorV1Impl):
             # Lazy worker-only import; the scheduler must not initialize NPU ops.
             from lmcache_ascend import c_ops
 
-            if not hasattr(c_ops, "dense_mla_dsa_group_direct_kv_transfer_prepared"):
+            if not hasattr(c_ops, "dense_mla_dsa_group_direct_kv_transfer_prepared") or (
+                parallel.decode_context_parallel_size > 1
+                and not hasattr(c_ops, "layerwise_prefill_dma_copy")
+            ):
                 raise ValueError("Rebuild LMCache-Ascend native extension before enabling decode_preemption_checkpoint")

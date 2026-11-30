@@ -21,6 +21,9 @@ from test_preemption_checkpoint import api as checkpoint_api
 api = checkpoint_api
 deployment = checkpoint_deployment
 ROOT = Path(__file__).resolve().parents[2]
+LMCACHE_ROOT = ROOT.parent / "LMCache"
+if not LMCACHE_ROOT.is_dir():
+    LMCACHE_ROOT = ROOT.parent / "LMCache-NPU"
 
 
 @pytest.mark.parametrize("ready", [True, False])
@@ -86,7 +89,7 @@ def test_actual_indexer_loader_preserves_full_mask_and_device_fence(mode, pd_rol
         clear_group=lambda group: objects.clear(),
     )
     base = implementation(
-        "../LMCache/lmcache/integration/vllm/vllm_v1_adapter.py",
+        LMCACHE_ROOT / "lmcache/integration/vllm/vllm_v1_adapter.py",
         "LMCacheConnectorV1Impl",
         {"_run_dsa_cold_indexer_load"},
         object,
@@ -192,7 +195,7 @@ def test_paired_lookup_activation_does_not_enable_remote_fill(
     role, checkpoint, remote, expected
 ):
     cls = implementation(
-        "../LMCache-NPU/lmcache/v1/cache_engine.py",
+        LMCACHE_ROOT / "lmcache/v1/cache_engine.py",
         "LMCacheEngine",
         {"_remote_fill_pair_lookup_enabled"},
         object,

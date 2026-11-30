@@ -5,8 +5,9 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
-from typing import Callable, Sequence
+from typing import Any, Callable, Sequence
 
+import numpy as np
 import torch
 
 
@@ -272,7 +273,8 @@ def plan_block_id_ranges_incremental(
     *, slot_capacity=None,
 ):
     """Plan only new ranges or a grown tail for one physical bank."""
-    starts, ends = tuple(starts), tuple(ends)
+    starts = starts if type(starts) is tuple else tuple(starts)
+    ends = ends if type(ends) is tuple else tuple(ends)
     if len(starts) != len(ends) or block_size <= 0:
         raise ValueError("Invalid incremental DMA ranges or block size")
     used_blocks = (
@@ -356,8 +358,9 @@ def prepare_source_addresses(
     source_objs, starts, ends, host_ptr, host_tokens, previous=None
 ):
     """Resolve new source metadata independently of physical destination banks."""
-    starts, ends = tuple(starts), tuple(ends)
-    owners = tuple(source_objs)
+    starts = starts if type(starts) is tuple else tuple(starts)
+    ends = ends if type(ends) is tuple else tuple(ends)
+    owners = source_objs if type(source_objs) is tuple else tuple(source_objs)
     if len(owners) != len(starts) or len(starts) != len(ends):
         raise ValueError("DMA source metadata differs from ranges")
     identities = tuple(map(id, owners))
@@ -375,9 +378,11 @@ def prepare_source_addresses(
             owners, identities, starts, ends, previous.table, keep, 0, 0
         )
     suffix = owners[keep:]
-    columns = torch.tensor(
-        [list(map(host_ptr, suffix)), list(map(host_tokens, suffix))],
-        dtype=torch.long,
+    columns = torch.stack(
+        (
+            _ptrs_to_int64_tensor(list(map(host_ptr, suffix))),
+            torch.tensor(list(map(host_tokens, suffix)), dtype=torch.long),
+        )
     )
     table, copied = _append_cpu_columns(
         previous.table if keep else None, keep, columns
@@ -421,8 +426,10 @@ def bind_incremental_copy_addresses(
     reuse_rows_in_place: bool = False,
 ) -> BoundCopyPrefix:
     """Keep stable rows; replace a grown tail and bind newly appended chunks."""
-    npu_ptrs = tuple(npu_ptrs)
-    plane_widths = tuple(plane_widths)
+    npu_ptrs = npu_ptrs if type(npu_ptrs) is tuple else tuple(npu_ptrs)
+    plane_widths = (
+        plane_widths if type(plane_widths) is tuple else tuple(plane_widths)
+    )
     old_count = len(previous.owners) if previous is not None else 0
     compatible = bool(
         slot_prefix_unchanged
@@ -438,12 +445,15 @@ def bind_incremental_copy_addresses(
     )
     if source_metadata is not None:
         starts, ends = source_metadata.starts, source_metadata.ends
+    else:
+        starts = starts if type(starts) is tuple else tuple(starts)
+        ends = ends if type(ends) is tuple else tuple(ends)
     stable_before_tail = bool(
         compatible
         and old_count > 0
         and current_ids[: old_count - 1] == previous.owner_ids[: old_count - 1]
-        and tuple(starts[: old_count - 1]) == previous.starts[: old_count - 1]
-        and tuple(ends[: old_count - 1]) == previous.ends[: old_count - 1]
+        and starts[: old_count - 1] == previous.starts[: old_count - 1]
+        and ends[: old_count - 1] == previous.ends[: old_count - 1]
     )
     tail_unchanged = (
         bool(
@@ -458,7 +468,9 @@ def bind_incremental_copy_addresses(
     begin_chunk = (
         old_count if tail_unchanged else old_count - 1 if stable_before_tail else 0
     )
-    first_segment = int(torch.searchsorted(plan.chunk, begin_chunk))
+    first_segment = (
+        int(torch.searchsorted(plan.chunk, begin_chunk)) if begin_chunk else 0
+    )
     if begin_chunk and previous is not None:
         if begin_chunk == old_count:
             previous_segments = len(previous.rows) // len(plane_widths)
@@ -470,23 +482,29 @@ def bind_incremental_copy_addresses(
             ))
     else:
         previous_segments = 0
-    suffix_plan = DmaPlan(
-        plan.chunk[first_segment:] - begin_chunk,
-        plan.slot[first_segment:],
-        plan.chunk_token[first_segment:],
-        plan.tokens[first_segment:],
+    suffix_plan = (
+        plan
+        if first_segment == 0 and begin_chunk == 0
+        else DmaPlan(
+            plan.chunk[first_segment:] - begin_chunk,
+            plan.slot[first_segment:],
+            plan.chunk_token[first_segment:],
+            plan.tokens[first_segment:],
+        )
     )
-    suffix_objs = source_objs[begin_chunk:]
+    suffix_objs = source_objs if begin_chunk == 0 else source_objs[begin_chunk:]
     suffix_rows = (
         bind_copy_addresses(
             suffix_plan,
             (source_metadata.table[0, begin_chunk:len(source_objs)]
              if source_metadata is not None else list(map(host_ptr, suffix_objs))),
             npu_ptrs,
-            (
-                torch.as_tensor(ends[begin_chunk:])
-                - torch.as_tensor(starts[begin_chunk:])
-            ).tolist(),
+            [
+                end - start
+                for start, end in zip(
+                    starts[begin_chunk:], ends[begin_chunk:], strict=False
+                )
+            ],
             plane_widths,
             element_bytes,
             device_to_host=False,
@@ -512,11 +530,16 @@ def bind_incremental_copy_addresses(
     return BoundCopyPrefix(
         owners=(
             source_metadata.owners
-            if source_metadata is not None else tuple(source_objs)
+            if source_metadata is not None
+            else (
+                source_objs
+                if type(source_objs) is tuple
+                else tuple(source_objs)
+            )
         ),
         owner_ids=current_ids,
-        starts=tuple(starts),
-        ends=tuple(ends),
+        starts=starts,
+        ends=ends,
         npu_ptrs=npu_ptrs,
         plane_widths=plane_widths,
         element_bytes=element_bytes,
@@ -555,6 +578,92 @@ def plan_bundle_copies(slots, chunk_sizes, bundle_tokens) -> DmaPlan:
     )
 
 
+def _ptrs_to_int64_tensor(
+    ptrs: Any, device: Any = None, *, pin_memory: bool = False
+) -> torch.Tensor:
+    """Convert 1D/2D uint64/int64 pointer sequences into a torch.int64 tensor."""
+    if isinstance(ptrs, torch.Tensor):
+        out = (
+            ptrs.view(torch.int64)
+            if ptrs.dtype == torch.uint64
+            else ptrs.to(dtype=torch.long)
+        )
+        if device is not None:
+            out = out.to(device=device)
+        return (
+            out.pin_memory()
+            if pin_memory and out.device.type == "cpu"
+            else out
+        )
+    if isinstance(ptrs, np.ndarray):
+        if not pin_memory and ptrs.dtype in (np.uint64, np.int64):
+            cpu_tensor = torch.from_numpy(
+                np.ascontiguousarray(ptrs).view(np.int64)
+            ).clone()
+            return (
+                cpu_tensor.to(device=device)
+                if device is not None
+                else cpu_tensor
+            )
+        rows: Any = ptrs.tolist()
+    elif isinstance(ptrs, (list, tuple)):
+        rows = ptrs
+    else:
+        rows = list(ptrs)
+    is_2d = bool(rows) and isinstance(rows[0], (list, tuple))
+    if not pin_memory:
+        try:
+            non_neg = (
+                all(
+                    isinstance(r, (list, tuple)) and min(r, default=0) >= 0
+                    for r in rows
+                )
+                if is_2d
+                else min(rows, default=0) >= 0
+            )
+        except TypeError:
+            non_neg = False
+        if non_neg:
+            try:
+                arr = np.array(rows, dtype=np.uint64, copy=True, order="C")
+            except (OverflowError, TypeError, ValueError):
+                arr = None
+            if arr is not None:
+                cpu_tensor = torch.from_numpy(arr.view(np.int64))
+                return (
+                    cpu_tensor.to(device=device)
+                    if device is not None
+                    else cpu_tensor
+                )
+    sign_bit = 1 << 63
+    mod_64 = 1 << 64
+
+    def _conv_i64(val: Any) -> int:
+        iv = int(val)
+        if iv >= mod_64 or iv < -sign_bit:
+            raise OverflowError("Pointer value out of 64-bit integer range")
+        return iv - mod_64 if iv >= sign_bit else iv
+
+    if is_2d:
+        if any(int(v) >= sign_bit or int(v) < -sign_bit for r in rows for v in r):
+            rows = [[_conv_i64(v) for v in r] for r in rows]
+    elif any(int(v) >= sign_bit or int(v) < -sign_bit for v in rows):
+        rows = [_conv_i64(v) for v in rows]
+    if device is not None:
+        out = torch.tensor(rows, dtype=torch.long, device=device)
+        return (
+            out.pin_memory()
+            if pin_memory and out.device.type == "cpu"
+            else out
+        )
+    if pin_memory:
+        return torch.tensor(rows, dtype=torch.long, pin_memory=True)
+    return torch.tensor(rows, dtype=torch.long)
+
+
+ptrs_to_int64_tensor = _ptrs_to_int64_tensor
+
+
 def bind_copy_addresses(
     plan,
     host_ptrs,
@@ -567,8 +676,8 @@ def bind_copy_addresses(
     host_chunk_tokens=None,
 ):
     """Broadcast segments x planes, returning native (dst, src, bytes) rows."""
-    host = torch.as_tensor(host_ptrs, dtype=torch.long)
-    npu = torch.as_tensor(npu_ptrs, dtype=torch.long)
+    host = _ptrs_to_int64_tensor(host_ptrs)
+    npu = _ptrs_to_int64_tensor(npu_ptrs)
     widths = torch.as_tensor(plane_widths, dtype=torch.long)
     sizes = torch.as_tensor(chunk_sizes, dtype=torch.long)
     physical = torch.as_tensor(
@@ -591,4 +700,9 @@ def bind_copy_addresses(
     device = npu[None, :] + plan.slot[:, None] * byte_width[None, :]
     size = plan.tokens[:, None] * byte_width[None, :]
     dst, src = (cpu, device) if device_to_host else (device, cpu)
-    return torch.stack((dst, src, size), dim=-1).reshape(-1, 3).tolist()
+    return (
+        torch.stack((dst, src, size), dim=-1)
+        .reshape(-1, 3)
+        .view(torch.uint64)
+        .tolist()
+    )
