@@ -24,7 +24,7 @@ int fail_wait = -1;
 int waits = 0;
 std::vector<int> calls;
 constexpr int wait_code = -1;
-enum Op { Allow, Block, Check, Take, Give, CopyBegin, CopyEnd, Compute, Protected, Join };
+enum Op { Allow, Block, Check, Take, Give, CopyBegin, CopyEnd, Compute, Protected, Join, Done };
 struct Task { Op op; int n = 0; };
 std::vector<Task> front, back;
 int notify;
@@ -35,16 +35,16 @@ std::vector<Task> &queue(aclrtStream stream) {
 }
 
 extern "C" aclError aclrtValueWait(void *addr, uint64_t value, uint32_t flag, aclrtStream stream) {
-  assert(addr == &word && value == 1 && flag == ACL_STREAM_WAIT_VALUE_GEQ && stream == &side_queue);
+  assert(addr == &word && value > 0 && flag == ACL_STREAM_WAIT_VALUE_GEQ && stream == &side_queue);
   calls.push_back(wait_code);
-  back.push_back({Check});
+  back.push_back({Check, static_cast<int>(value)});
   return waits++ == fail_wait ? ACL_ERROR_INVALID_PARAM : ACL_SUCCESS;
 }
 
 extern "C" aclError aclrtValueWrite(void *addr, uint64_t value, uint32_t flag, aclrtStream stream) {
-  assert(addr == &word && value <= 1 && flag == 0 && stream == &main_queue);
+  assert(addr == &word && flag == 0 && stream == &main_queue);
   word = value;
-  front.push_back({value ? Allow : Block});
+  front.push_back({value ? Allow : Block, static_cast<int>(value)});
   return ACL_SUCCESS;
 }
 
@@ -110,6 +110,7 @@ bool advance(State &s, Owner who) {
     break;
   case Compute: break;
   case Join: if (s.b != back.size()) return false; break;
+  case Done: assert(false); break;
   }
   ++pc;
   return true;
@@ -154,6 +155,80 @@ void check_dynamic_windows() {
               seen.size(), divisions.size(), pieces);
 }
 
+void check_nonblocking_windows() {
+  front.clear();
+  back.clear();
+  constexpr int layers = 3, per_layer = 2;
+  for (int layer = 1; layer <= layers; ++layer) {
+    auto launch = [layer](int) {
+      back.push_back({CopyBegin, layer});
+      back.push_back({CopyEnd, layer});
+    };
+    assert(lmc::submit_sparse_graph_pieces(&side_queue, &word, per_layer, launch, nullptr, layer) == ACL_SUCCESS);
+    back.push_back({Done, layer});
+  }
+  auto limit = [](int n) { assert(lmc::write_prefetch_gate(&word, n, &main_queue) == ACL_SUCCESS); };
+  limit(layers);
+  front.push_back({Compute});
+  limit(0);
+  front.push_back({Protected});
+  for (int layer = 1; layer <= layers; ++layer) {
+    limit(layer);
+    front.push_back({Join, layer});
+    limit(0);
+    front.push_back({Protected, layer});
+  }
+  // Every distinct ordering of the actual write/wait/launch instructions.
+  // An admitted piece can cross close either before or after kernel start.
+  using Position = std::tuple<size_t, size_t, int, int, int, int>;
+  std::set<Position> visited;
+  std::vector<Position> todo{{0, 0, 0, 0, 0, 0}};
+  bool tail_in_flight = false, tail_not_started = false, all_ready_early = false;
+  while (!todo.empty()) {
+    auto state = todo.back();
+    todo.pop_back();
+    if (!visited.insert(state).second) continue;
+    auto [f, b, grant, admitted, running, done] = state;
+    if (f == front.size() && b == back.size()) {
+      assert(!grant && !admitted && !running && done == layers);
+      continue;
+    }
+    bool progress = false;
+    if (f < front.size()) {
+      auto [op, n] = front[f];
+      if (op != Join || done >= n) {
+        assert(op == Allow || op == Block || op == Compute || op == Protected || op == Join);
+        if (op == Protected) {
+          assert(!grant && done >= n);
+          tail_in_flight |= running != 0;
+          tail_not_started |= admitted != 0 && running == 0;
+          all_ready_early |= n == 0 && done == layers;
+        }
+        todo.emplace_back(f + 1, b, op == Allow || op == Block ? n : grant, admitted, running, done);
+        progress = true;
+      }
+    }
+    if (b < back.size()) {
+      auto [op, n] = back[b];
+      if (op != Check || grant >= n) {
+        switch (op) {
+        case Check: assert(!admitted && !running && n == done + 1); admitted = n; break;
+        case CopyBegin: assert(admitted == n && !running); running = n; break;
+        case CopyEnd: assert(running == n && admitted == n); admitted = running = 0; break;
+        case Done: assert(!admitted && !running && n == done + 1); done = n; break;
+        default: assert(false);
+        }
+        todo.emplace_back(f, b + 1, grant, admitted, running, done);
+        progress = true;
+      }
+    }
+    assert(progress && "layer-scoped device queues deadlocked");
+  }
+  assert(tail_in_flight && tail_not_started && all_ready_early);
+  std::printf("%zu reachable states, nonblocking close, FIFO tail and three consumer deadlines verified\n",
+              visited.size());
+}
+
 int main() {
   aclrtNotify token = nullptr;
   assert(lmc::create_copy_notify(&token) == ACL_SUCCESS && token == &notify);
@@ -171,6 +246,7 @@ int main() {
   assert(lmc::submit_sparse_graph_pieces(&side_queue, nullptr, 3, launch) == ACL_SUCCESS);
   assert((calls == std::vector<int>{0, 0, 1, 2}));
   check_dynamic_windows();
+  check_nonblocking_windows();
   assert(lmc::destroy_copy_notify(token) == ACL_SUCCESS);
   return 0;
 }

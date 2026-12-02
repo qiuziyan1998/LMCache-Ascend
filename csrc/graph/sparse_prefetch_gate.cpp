@@ -5,9 +5,9 @@
 // The torch_npu wheel also ships ACL headers with the SDK's include guards.
 // Compile the runtime calls in this translation unit using the toolkit headers.
 namespace lmc {
-aclError write_prefetch_gate(void *word, bool allowed, aclrtStream stream) {
+aclError write_prefetch_gate(void *word, uint64_t through_layer, aclrtStream stream) {
 #if LMC_HAS_SFA_STREAM_VALUES
-  return aclrtValueWrite(word, allowed ? 1 : 0, 0, stream);
+  return aclrtValueWrite(word, through_layer, 0, stream);
 #else
   return ACL_ERROR_FEATURE_UNSUPPORTED;
 #endif
@@ -34,8 +34,8 @@ aclError destroy_copy_notify(aclrtNotify token) {
   return aclrtDestroyNotify(token);
 }
 
-aclError wait_for_copy_window(void *word, aclrtNotify token, aclrtStream stream) {
-  aclError rc = aclrtValueWait(word, 1, ACL_STREAM_WAIT_VALUE_GEQ, stream);
+aclError wait_for_copy_window(void *word, aclrtNotify token, aclrtStream stream, uint64_t layer) {
+  aclError rc = aclrtValueWait(word, layer, ACL_STREAM_WAIT_VALUE_GEQ, stream);
   if (rc == ACL_SUCCESS && token != nullptr) {
     rc = aclrtWaitAndResetNotify(token, stream, 0);
   }

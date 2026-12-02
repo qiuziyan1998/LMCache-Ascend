@@ -774,9 +774,14 @@ void set_sparse_graph_prefetch_allowed(const torch::Tensor &gate_word, bool allo
   cmd.Run();
 }
 
-SparsePrefetchGate::SparsePrefetchGate(const torch::Tensor &word) : word(word) {
+SparsePrefetchGate::SparsePrefetchGate(const torch::Tensor &word, int32_t layer)
+    : word(word), layer(layer) {
   prefetch_gate_address(word);
+  TORCH_CHECK(layer >= 0, "SFA admission layer must be nonnegative");
 #if LMC_HAS_SFA_STREAM_VALUES
+  if (layer != 0) {
+    return;
+  }
   const c10::OptionalDeviceGuard guard(device_of(word));
   auto rc = lmc::create_copy_notify(&token);
   TORCH_CHECK(rc == ACL_SUCCESS, "Creating sparse prefetch Notify failed: ", rc);
@@ -800,12 +805,25 @@ SparsePrefetchGate::~SparsePrefetchGate() {
 }
 
 void SparsePrefetchGate::set_open(bool open) const {
+  TORCH_CHECK(layer == 0, "Use set_limit for layer-scoped copy admission");
   const c10::OptionalDeviceGuard guard(device_of(word));
   aclrtStream stream = c10_npu::getCurrentNPUStream().stream();
   at_npu::native::OpCommand cmd;
   cmd.Name("set_sparse_graph_copy_window");
   cmd.SetCustomHandler([address = word.data_ptr<int64_t>(), token = token, open, stream]() -> int {
     return lmc::set_copy_window(address, token, open, stream);
+  });
+  cmd.Run();
+}
+
+void SparsePrefetchGate::set_limit(int32_t through_layer) const {
+  TORCH_CHECK(layer > 0 && through_layer >= 0, "Invalid layer-scoped SFA admission limit");
+  const c10::OptionalDeviceGuard guard(device_of(word));
+  aclrtStream stream = c10_npu::getCurrentNPUStream().stream();
+  at_npu::native::OpCommand cmd;
+  cmd.Name("set_sparse_graph_copy_limit");
+  cmd.SetCustomHandler([address = word.data_ptr<int64_t>(), through_layer, stream]() -> int {
+    return lmc::write_prefetch_gate(address, through_layer, stream);
   });
   cmd.Run();
 }
@@ -912,11 +930,15 @@ void sparse_graph_kv_transfer(
               "Prefetch gate and transfer must be on the same NPU");
   void *gate = gate_word ? prefetch_gate_address(*gate_word) : nullptr;
   aclrtNotify token = nullptr;
+  uint64_t layer = 1;
   if (admission) {
     TORCH_CHECK(!gate_word && admission->word.device() == selected.device(),
                 "A copy window requires its own gate on the transfer device");
     gate = admission->word.data_ptr<int64_t>();
     token = admission->token;
+    if (admission->layer > 0) {
+      layer = static_cast<uint64_t>(admission->layer);
+    }
   }
   uint8_t *plan_ptr = nullptr;
   if (copy_plan) {
@@ -949,7 +971,7 @@ void sparse_graph_kv_transfer(
           static_cast<int32_t>(requests), row_width, count_stride,
           static_cast<int32_t>(k_bytes), static_cast<int32_t>(pe_bytes), destination_slots,
           piece, static_cast<int32_t>(pieces), plan_ptr);
-    }, token);
+    }, token, layer);
   });
   cmd.Run();
 }

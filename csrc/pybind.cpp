@@ -435,8 +435,9 @@ PYBIND11_MODULE(c_ops, m) {
         py::arg("selected_token_counts") = py::none(),
         py::arg("diagnostic_layer_id") = -1);
   py::class_<SparsePrefetchGate, std::shared_ptr<SparsePrefetchGate>>(m, "SparsePrefetchGate")
-      .def(py::init<const torch::Tensor &>())
-      .def("set_open", &SparsePrefetchGate::set_open);
+      .def(py::init<const torch::Tensor &, int32_t>(), py::arg("word"), py::arg("layer") = 0)
+      .def("set_open", &SparsePrefetchGate::set_open)
+      .def("set_limit", &SparsePrefetchGate::set_limit);
   m.def("sparse_graph_kv_transfer", &sparse_graph_kv_transfer,
         py::arg("destination_state"), py::arg("slots"), py::arg("selected"),
         py::arg("counts"), py::arg("ptrs"), py::arg("limits"), py::arg("chunk_size"),

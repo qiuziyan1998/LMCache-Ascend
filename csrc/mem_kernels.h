@@ -260,12 +260,15 @@ void sparse_mla_dsa_batched_direct_kv_transfer_fast(
 // A graph key retains this gate until all of its replays have completed.
 class SparsePrefetchGate {
 public:
-  explicit SparsePrefetchGate(const torch::Tensor &word);
+  // Zero keeps the original exclusive, Notify-based gate for existing callers.
+  explicit SparsePrefetchGate(const torch::Tensor &word, int32_t layer = 0);
   ~SparsePrefetchGate();
   SparsePrefetchGate(const SparsePrefetchGate &) = delete;
   SparsePrefetchGate &operator=(const SparsePrefetchGate &) = delete;
   void set_open(bool open) const;
+  void set_limit(int32_t through_layer) const;
   const torch::Tensor word;
+  const int32_t layer;
   aclrtNotify token = nullptr;
 };
 
