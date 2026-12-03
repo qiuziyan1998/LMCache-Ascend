@@ -78,7 +78,8 @@ void check_ranges() {
   Pages p(4, 1024, 128, 0);
   auto ref = buffer(2048), actual = buffer(2048);
   PackTeam team(4);
-  for (int n : {0, 1, 400, 520, 730, 1592}) {
+  PackTeam fixed(16, false);
+  for (int n : {0, 1, 3, 15, 16, 400, 520, 730, 1592}) {
     for (int case_id = 0; case_id < 4; ++case_id) {
       std::vector<Row> rows;
       for (int i = 0; i < n; ++i)
@@ -94,6 +95,9 @@ void check_ranges() {
       check_packet(actual.data(), got, ref.data(), expected);
       const int threads = std::clamp(n * row_bytes / (256*1024), 1, 4);
       assert(got.threads == threads);
+      const auto forced = fixed.pack(actual.data(), rows, handles.data(), k, pe);
+      check_packet(actual.data(), forced, ref.data(), expected);
+      assert(forced.threads == std::clamp(n, 1, 16));
     }
   }
   // Two graph arenas can share one team. A slow caller must not lose its
@@ -110,7 +114,7 @@ void check_ranges() {
     }
   });
   for (auto &caller : callers) caller.join();
-  std::puts("[HOST_PACK] byte parity passed, holes, skew, empty, 1/2/3/4 workers, concurrent arenas");
+  std::puts("[HOST_PACK] byte parity passed, holes, skew, empty, adaptive and explicit 16 workers, concurrent arenas");
 }
 
 constexpr int lanes = 16, history = 24576;
@@ -211,7 +215,7 @@ template <class Emit> void print_list(size_t begin, size_t size, Emit emit) {
     emit(i);
   }
 }
-void benchmark(const char *ids_file, const std::vector<int> &limits) {
+void benchmark(const char *ids_file, const std::vector<int> &limits, bool size_adaptive) {
   std::vector<Pages> sources;
   sources.reserve(3);
   for (int l = 0; l < 3; ++l) sources.emplace_back(lanes, history, 1024, l);
@@ -223,7 +227,7 @@ void benchmark(const char *ids_file, const std::vector<int> &limits) {
   std::vector<std::unique_ptr<PackTeam>> teams(arms);
   for (size_t i = 1; i < arms; ++i) {
     const int capacity = std::min(limits[i], cpus);
-    if (capacity > 1) teams[i] = std::make_unique<PackTeam>(capacity);
+    if (capacity > 1) teams[i] = std::make_unique<PackTeam>(capacity, size_adaptive);
   }
   for (bool rotate : {false, true}) {
     // Balance every permutation. Each arm sees the same token list in a
@@ -296,11 +300,12 @@ int main(int argc, char **argv) {
     return 0;
   }
   if (std::string(argv[1]) != "--bench" || argc > 3) return 2;
-  const auto limits = benchmark_limits(std::getenv("VLLM_ASCEND_SFA_HOST_PACK_THREADS"));
+  const char *setting = std::getenv("VLLM_ASCEND_SFA_HOST_PACK_THREADS");
+  const auto limits = benchmark_limits(setting);
   if (limits.empty()) {
     std::fputs("VLLM_ASCEND_SFA_HOST_PACK_THREADS must be a positive integer\n", stderr);
     return 2;
   }
   check_ranges();
-  benchmark(argc == 3 ? argv[2] : nullptr, limits);
+  benchmark(argc == 3 ? argv[2] : nullptr, limits, setting == nullptr);
 }

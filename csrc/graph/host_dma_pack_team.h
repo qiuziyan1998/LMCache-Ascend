@@ -10,7 +10,7 @@ namespace lmc::host_dma {
 // packs one range. Helpers never call ACL and sleep between payloads.
 class PackTeam {
 public:
-  explicit PackTeam(int threads);
+  explicit PackTeam(int threads, bool size_adaptive = true);
   ~PackTeam();
   PackTeam(const PackTeam &) = delete;
   PackTeam &operator=(const PackTeam &) = delete;
@@ -28,6 +28,7 @@ private:
   void stop();
   void serve(int index);
   void copy_slice(const Work &work, int index);
+  const bool size_adaptive_;
   std::vector<int> written_;
   std::vector<std::thread> helpers_;
   std::mutex dispatch_, mutex_;

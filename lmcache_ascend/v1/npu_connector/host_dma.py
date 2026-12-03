@@ -83,6 +83,7 @@ class HostDmaPool:
             else os.cpu_count()
         )
         self.pack_threads = min(pack_threads, available or 1)
+        self.size_adaptive = "VLLM_ASCEND_SFA_HOST_PACK_THREADS" not in os.environ
         self.pack_team = None
         self.arenas = {}
         self.stream = None
@@ -104,7 +105,7 @@ class HostDmaPool:
                 raise RuntimeError(
                     "rebuild LMCache-Ascend to enable parallel host DMA packing"
                 )
-            self.pack_team = c_ops.HostDmaPackTeam(self.pack_threads)
+            self.pack_team = c_ops.HostDmaPackTeam(self.pack_threads, self.size_adaptive)
         k, pe = edges[0].destinations
         if self.stream is not None and self.stream != edges[0].stream:
             raise ValueError("host DMA staging must be ordered on one graph-side FIFO")

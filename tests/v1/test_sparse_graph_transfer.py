@@ -63,8 +63,9 @@ def host_dma_module(monkeypatch):
     return module
 
 
+@pytest.mark.parametrize("setting", [None, "4"])
 def test_host_dma_pool_shares_helpers_and_obeys_rank_affinity(
-    host_dma_module, monkeypatch
+    host_dma_module, monkeypatch, setting
 ):
     native = Mock()
     package = ModuleType("lmcache_ascend")
@@ -73,6 +74,10 @@ def test_host_dma_pool_shares_helpers_and_obeys_rank_affinity(
     monkeypatch.setattr(
         host_dma_module.os, "sched_getaffinity", lambda _: {2, 3}, raising=False
     )
+    if setting is None:
+        monkeypatch.delenv("VLLM_ASCEND_SFA_HOST_PACK_THREADS", raising=False)
+    else:
+        monkeypatch.setenv("VLLM_ASCEND_SFA_HOST_PACK_THREADS", setting)
     pool = host_dma_module.HostDmaPool(4)
     assert pool.pack_threads == 2
     edge = SimpleNamespace(
@@ -85,7 +90,7 @@ def test_host_dma_pool_shares_helpers_and_obeys_rank_affinity(
     shared = pool.group((edge,), 8)
     pool.group((edge,), 16)
     assert shared.storage is single.storage and native.HostDmaArena.call_count == 2
-    native.HostDmaPackTeam.assert_called_once_with(2)
+    native.HostDmaPackTeam.assert_called_once_with(2, setting is None)
     assert len(native.HostDmaJob.call_args_list[0].args) == 5
     assert all(
         call.args[-1] is native.HostDmaPackTeam.return_value

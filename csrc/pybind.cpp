@@ -251,7 +251,7 @@ PYBIND11_MODULE(c_ops, m) {
   using lmc::host_dma::Job;
   using lmc::host_dma::PackTeam;
   py::class_<PackTeam, std::shared_ptr<PackTeam>>(m, "HostDmaPackTeam")
-      .def(py::init<int>());
+      .def(py::init<int, bool>(), py::arg("threads"), py::arg("size_adaptive") = true);
   py::class_<Arena, std::shared_ptr<Arena>>(m, "HostDmaArena")
       .def(py::init([](int n, int w, int l, int k, int pe, torch::Tensor stage, torch::Tensor words) {
         const int64_t rows = int64_t(n) * w;

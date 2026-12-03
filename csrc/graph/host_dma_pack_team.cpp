@@ -3,7 +3,7 @@
 #include <stdexcept>
 
 namespace lmc::host_dma {
-PackTeam::PackTeam(int threads) {
+PackTeam::PackTeam(int threads, bool size_adaptive) : size_adaptive_(size_adaptive) {
   if (threads < 1) throw std::invalid_argument("host DMA pack thread count must be positive");
   written_.resize(threads);
   helpers_.reserve(threads - 1);
@@ -45,7 +45,8 @@ Packet PackTeam::pack(uint8_t *out, const std::vector<Row> &rows,
                       const uintptr_t *tables, int k_bytes, int pe_bytes) {
   constexpr size_t min_bytes_per_thread = 256 * 1024;
   const int row_bytes = k_bytes + pe_bytes;
-  const int threads = static_cast<int>(std::min(written_.size(), rows.size() * row_bytes / min_bytes_per_thread));
+  const size_t participants = size_adaptive_ ? rows.size() * row_bytes / min_bytes_per_thread : rows.size();
+  const int threads = static_cast<int>(std::min(written_.size(), participants));
   if (threads < 2) return lmc::host_dma::pack(out, rows, tables, k_bytes, pe_bytes);
 
   // Separate arenas may use the same team. Keep a single dispatch in flight
