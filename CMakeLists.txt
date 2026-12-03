@@ -93,8 +93,17 @@ else()
         return ACL_STREAM_WAIT_VALUE_GEQ;
       }
     ]] LMC_HAS_SFA_STREAM_VALUES)
+    check_cxx_source_compiles([[
+      #include <acl/acl_rt.h>
+      int main() { (void)sizeof(&aclrtLaunchHostFunc); return ACL_STREAM_WAIT_VALUE_EQ; }
+    ]] LMC_HAS_HOST_FUNC)
     cmake_pop_check_state()
     if(LMC_HAS_SFA_STREAM_VALUES)
+      if(LMC_HAS_HOST_FUNC)
+        find_package(Threads REQUIRED)
+        target_link_libraries(c_ops PRIVATE Threads::Threads)
+        target_compile_definitions(c_ops PRIVATE LMC_HAS_SFA_HOST_DMA=1)
+      endif()
       target_compile_definitions(c_ops PRIVATE LMC_HAS_SFA_STREAM_VALUES=1)
       target_link_libraries(c_ops PRIVATE "${LMC_ACL_RT}")
     endif()

@@ -6,6 +6,8 @@
 #include "mem_alloc.h"
 #include "mem_kernels.h"
 #include "indexer_c8.h"
+#include "graph/host_dma.h"
+#include "graph/sparse_graph_kernel.h"
 #include "pos_kernels.h"
 #include <cstdint>
 #include <chrono>
@@ -241,6 +243,53 @@ py::tuple dense_mla_dsa_group_direct_kv_transfer_fast_wrapper(
 }
 
 PYBIND11_MODULE(c_ops, m) {
+#if LMC_HAS_SFA_HOST_DMA
+  using lmc::host_dma::Arena;
+  using lmc::host_dma::Job;
+  py::class_<Arena, std::shared_ptr<Arena>>(m, "HostDmaArena")
+      .def(py::init([](int n, int w, int l, int k, int pe, torch::Tensor stage, torch::Tensor words) {
+        const int64_t rows = int64_t(n) * w;
+        TORCH_CHECK(n > 0 && w > 0 && rows < INT32_MAX / 8 && k > 0 && pe > 0 &&
+                    int64_t(k) + pe < INT32_MAX && stage.scalar_type() == at::kByte &&
+                    stage.dim() == 2 && stage.size(0) == l &&
+                    stage.size(1) == (((rows + 2) * 4 + 63) / 64 * 64 + rows * (int64_t(k) + pe) + 63) / 64 * 64 &&
+                    words.scalar_type() == at::kLong && words.numel() >= 1 && stage.is_contiguous() &&
+                    words.is_contiguous() && stage.device().is_privateuseone() && stage.device() == words.device() &&
+                    !(reinterpret_cast<uintptr_t>(words.data_ptr()) % 64) &&
+                    !(reinterpret_cast<uintptr_t>(stage.data_ptr()) % 64), "invalid host DMA staging storage");
+        c10::OptionalDeviceGuard guard(device_of(stage));
+        auto flag = reinterpret_cast<uintptr_t>(words.data_ptr());
+        return std::make_shared<Arena>(n, w, l, k, pe, reinterpret_cast<uintptr_t>(stage.data_ptr()), flag);
+      }), py::keep_alive<1, 7>(), py::keep_alive<1, 8>())
+      .def("stream_id", &Arena::stream_id);
+  py::class_<Job>(m, "HostDmaJob")
+      .def(py::init<std::shared_ptr<Arena>, int, int, int, bool>(), py::keep_alive<1, 2>())
+      .def("begin", [](Job &j, uintptr_t ids, int bytes, uintptr_t counts, const std::vector<uintptr_t> &tables) {
+        j.begin(reinterpret_cast<uintptr_t>(c10_npu::getCurrentNPUStream().stream()), ids, bytes, counts, tables);
+      })
+      .def("scatter", [](Job &j, int layer, int64_t limit, torch::Tensor stage, torch::Tensor slots,
+                         torch::Tensor k, torch::Tensor pe) {
+        TORCH_CHECK(k.dim() == 4 && pe.dim() == 4 && stage.scalar_type() == at::kByte &&
+                    (slots.scalar_type() == at::kLong || slots.scalar_type() == at::kInt) &&
+                    k.device().type() == c10::DeviceType::PrivateUse1 && k.device() == pe.device() &&
+                    k.device() == slots.device() && k.device() == stage.device() && k.is_contiguous() &&
+                    pe.is_contiguous() && slots.is_contiguous() && stage.is_contiguous() &&
+                    k.size(0) == pe.size(0) && k.size(1) == pe.size(1) &&
+                    slots.numel() > 0 && slots.numel() < INT32_MAX / 8,
+                    "Invalid host DMA scatter layout");
+        c10::OptionalDeviceGuard guard(device_of(k));
+        const auto cores = sparse_copy_cores(slots.numel(), 1, false, limit);
+        auto stream = c10_npu::getCurrentNPUStream().stream();
+        j.wait(reinterpret_cast<uintptr_t>(stream), layer);
+        lmc::launch_host_dma_scatter(stream, cores, slots.scalar_type() == at::kLong,
+            static_cast<uint8_t *>(stage.data_ptr()), static_cast<uint8_t *>(slots.data_ptr()),
+            static_cast<uint8_t *>(k.data_ptr()), static_cast<uint8_t *>(pe.data_ptr()), slots.numel(),
+            k.size(2) * k.size(3) * k.element_size(), pe.size(2) * pe.size(3) * pe.element_size(),
+            k.size(0) * k.size(1));
+      })
+      .def("last_sample", &Job::last_sample)
+      .def("h2d_time_us", &Job::h2d_time_us);
+#endif
   m.attr("INDEXER_C8_BLOCK_MAP_ABI") = 1;
   py::class_<lmc::IndexerC8State>(m, "IndexerC8State")
       .def(py::init<torch::Tensor, c10::optional<torch::Tensor>, int64_t, c10::optional<torch::Tensor>>(),

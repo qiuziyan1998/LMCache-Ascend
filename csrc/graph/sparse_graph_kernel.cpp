@@ -125,6 +125,37 @@ public:
     }
   }
 
+  __aicore__ inline void Scatter(GM_ADDR stage, GM_ADDR slots, GM_ADDR k, GM_ADDR pe,
+                                 int32_t max_rows, int32_t k_bytes, int32_t pe_bytes,
+                                 int64_t slot_capacity) {
+    auto *header = reinterpret_cast<__gm__ int32_t *>(stage);
+    clean_invalidate_line(header);
+    const int32_t n = header[0], offset = header[1];
+    if (n < 1 || n > max_rows || offset < 0 || offset % 64 ||
+        offset < (n + 2) * 4 || offset > ((max_rows + 2) * 4 + 63) / 64 * 64) return;
+    const int cores = AscendC::GetBlockNum(), core = AscendC::GetBlockIdx();
+    const int begin = static_cast<int>(static_cast<int64_t>(n) * core / cores);
+    const int end = static_cast<int>(static_cast<int64_t>(n) * (core + 1) / cores);
+    if (begin == end) return;
+    clean_invalidate_range(header, 2 + begin, 1 + end);
+    auto map = reinterpret_cast<__gm__ Slot *>(slots);
+    pipe_.InitBuffer(queue_, 2, k_bytes > pe_bytes ? k_bytes : pe_bytes);
+    uintptr_t previous_line = 0;
+    for (int i = begin; i < end; ++i) {
+      const int flat = header[2 + i];
+      if (flat < 0 || flat >= max_rows) continue;
+      const uintptr_t line = reinterpret_cast<uintptr_t>(map + flat) & ~uintptr_t{63};
+      if (line != previous_line) {
+        clean_invalidate_line(reinterpret_cast<__gm__ int32_t *>(map + flat));
+        previous_line = line;
+      }
+      const int64_t dst = map[flat];
+      if (dst < 0 || dst >= slot_capacity) continue;
+      const uint64_t row = reinterpret_cast<uint64_t>(stage) + offset + static_cast<int64_t>(i) * (k_bytes + pe_bytes);
+      Copy(row, k, 0, dst, k_bytes);
+      Copy(row + k_bytes, pe, 0, dst, pe_bytes);
+    }
+  }
 private:
   __aicore__ inline void Copy(uint64_t source, GM_ADDR destination,
                               int64_t token, int64_t slot, int32_t bytes) {
@@ -206,7 +237,26 @@ PLANNED_KERNEL(sfa_copy_planned_piece_i32_s64, int32_t, int64_t)
 PLANNED_KERNEL(sfa_copy_planned_piece_i64_s32, int64_t, int32_t)
 PLANNED_KERNEL(sfa_copy_planned_piece_i64_s64, int64_t, int64_t)
 
+#define SCATTER_ARGS GM_ADDR stage, GM_ADDR slots, GM_ADDR k, GM_ADDR pe, int32_t n, int32_t kb, int32_t pb, int64_t cap
+#define SCATTER_VALUES stage, slots, k, pe, n, kb, pb, cap
+extern "C" __global__ __aicore__ void sfa_dma_scatter_s64(SCATTER_ARGS) {
+  KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
+  SparseGraphCopy<int32_t, int64_t> copy;
+  copy.Scatter(SCATTER_VALUES);
+}
+extern "C" __global__ __aicore__ void sfa_dma_scatter_s32(SCATTER_ARGS) {
+  KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
+  SparseGraphCopy<int32_t, int32_t> copy;
+  copy.Scatter(SCATTER_VALUES);
+}
 namespace lmc {
+void launch_host_dma_scatter(void *stream, int cores, bool wide, uint8_t *stage, uint8_t *slots,
+                             uint8_t *k, uint8_t *pe, int32_t n, int32_t kb, int32_t pb, int64_t cap) {
+  if (wide) sfa_dma_scatter_s64<<<cores, nullptr, stream>>>(SCATTER_VALUES);
+  else sfa_dma_scatter_s32<<<cores, nullptr, stream>>>(SCATTER_VALUES);
+}
+#undef SCATTER_ARGS
+#undef SCATTER_VALUES
 void launch_sparse_copy_plan(void *stream, uint8_t *counts, uint8_t *dense, uint8_t *limits,
                              uint8_t *plan, int32_t requests, int32_t stride, int32_t width,
                              int32_t pieces, int32_t cores) {

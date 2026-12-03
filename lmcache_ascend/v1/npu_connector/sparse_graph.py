@@ -111,6 +111,19 @@ class SparseGraphTransfer:
         self.state = prepare_sparse_direct_destination_state(
             list(kv_caches), slot_mapping, KVCacheFormat.MLA_LATENT.value, 0, 0, 0
         )
+        self.pe_bytes = (
+            kv_caches[1].shape[-2]
+            * kv_caches[1].shape[-1]
+            * kv_caches[1].element_size()
+        )
+        self.host_dma_lanes = None
+
+    def enable_host_dma(self) -> None:
+        """Called during graph preparation before binding live requests."""
+        if self.host_dma_lanes is None:
+            self.host_dma_lanes = torch.zeros(
+                self.request_capacity, dtype=torch.int64, device=self.device
+            )
 
     def bind(self, source: PreparedSparseSource, layer_id: int) -> None:
         """Upload request pointers before forward, without changing addresses."""
@@ -195,16 +208,32 @@ class SparseGraphTransfer:
         ):
             raise ValueError("Invalid or duplicate graph source lane")
         selected = range(len(sources)) if lanes is None else lanes
+        host_tables = {}
         # Validate all affected lanes before overwriting this layer's state.
         for lane in selected:
             source = sources[lane] if lane < len(sources) else None
             if source is not None:
                 self._validate_source(source, layer_id)
+                if self.host_dma_lanes is not None:
+                    from lmcache_ascend.v1.npu_connector.host_dma import (
+                        source_descriptor,
+                    )
+
+                    host_tables[lane] = source_descriptor(
+                        source, layer_id, self.chunk_size, self.k_bytes, self.pe_bytes
+                    )
         if lanes is None:
             self.ptrs.zero_()
             self.valid_tokens.zero_()
+            if self.host_dma_lanes is not None:
+                self.host_dma_lanes.zero_()
         for lane in selected:
             source = sources[lane] if lane < len(sources) else None
+            if self.host_dma_lanes is not None:
+                table = host_tables.get(lane)
+                self.host_dma_lanes[lane].fill_(
+                    table.data_ptr() if table is not None else 0
+                )
             if source is None:
                 if lanes is not None:
                     self.ptrs[
@@ -298,3 +327,5 @@ class SparseGraphTransfer:
     def clear_source(self) -> None:
         """Disable transfers for no-offload steps without changing graph inputs."""
         self.valid_tokens.zero_()
+        if self.host_dma_lanes is not None:
+            self.host_dma_lanes.zero_()

@@ -4,6 +4,8 @@
 
 namespace lmc {
 constexpr int32_t kPieceFields = 4;
+void launch_host_dma_scatter(void *stream, int cores, bool wide, uint8_t *stage, uint8_t *slots,
+                             uint8_t *k, uint8_t *pe, int32_t n, int32_t kb, int32_t pb, int64_t cap);
 void launch_sparse_copy_plan(void *stream, uint8_t *counts, uint8_t *dense, uint8_t *limits,
                              uint8_t *plan, int32_t requests, int32_t stride, int32_t width,
                              int32_t pieces, int32_t cores);

@@ -828,7 +828,7 @@ void SparsePrefetchGate::set_limit(int32_t through_layer) const {
   cmd.Run();
 }
 
-static uint32_t sparse_copy_cores(int64_t capacity, int64_t pieces, bool admitted, int64_t max_cores) {
+uint32_t sparse_copy_cores(int64_t capacity, int64_t pieces, bool admitted, int64_t max_cores) {
   TORCH_CHECK(max_cores >= 0 && max_cores <= std::numeric_limits<uint32_t>::max(),
               "max_aiv_cores must be zero (automatic) or a positive uint32 value");
   const int64_t rows = admitted ? 1 + (capacity - 1) / pieces : capacity;

@@ -33,6 +33,13 @@ def test_moe_gate_replays_registered_history(index, slot):
     )
 
 
+@pytest.mark.parametrize("index,slot", [(torch.int32, torch.int64), (torch.int64, torch.int32)])
+def test_host_dma_replays_changing_registered_sources(index, slot):
+    test_one_capture_replays_live_topk_and_growing_cpu_history(
+        4, (torch.bfloat16, index, slot, True), True, True, host_dma=True
+    )
+
+
 @pytest.mark.parametrize("tail", [13, 1024])
 def test_prepared_pairs_multilayer_strided_bind(tail):
     """Real NPU table arithmetic/copies at 1M capacity, without reading KV payload."""
@@ -86,7 +93,7 @@ def test_prepared_pairs_multilayer_strided_bind(tail):
     ],
 )
 def test_one_capture_replays_live_topk_and_growing_cpu_history(
-    request_capacity, payload, incremental, prepared_pairs, pieces=1, moe_gate=False
+    request_capacity, payload, incremental, prepared_pairs, pieces=1, moe_gate=False, host_dma=False
 ):
     from lmcache.v1.gpu_connector.sparse import (
         PreparedSparseSource,
@@ -192,7 +199,30 @@ def test_one_capture_replays_live_topk_and_growing_cpu_history(
         else:
             gate_word = None
 
+        if host_dma:
+            from types import SimpleNamespace
+
+            from lmcache_ascend.v1.npu_connector.host_dma import HostDmaPool
+
+            side = torch.npu.Stream(device=device)
+            fork, done = torch.npu.Event(), torch.npu.Event()
+            dense = torch.empty(request_capacity, dtype=torch.int32, device=device)
+            edge = SimpleNamespace(transfer=transfer, destinations=caches, max_aiv_cores=20, stream=side)
+            dma = HostDmaPool().group((edge,), 4)
+
         def load(selected):
+            if host_dma:
+                dense.copy_(count_storage[:, 0])
+                edge.payload = (selected, dense, slots)
+                main = torch.npu.current_stream()
+                fork.record(main)
+                with torch.npu.stream(side):
+                    side.wait_event(fork)
+                    dma.begin(edge.payload)
+                    dma.scatter(0, edge)
+                    done.record(side)
+                main.wait_event(done)
+                return
             if side is None:
                 transfer.load(selected, counts, slots)
                 return
@@ -251,7 +281,7 @@ def test_one_capture_replays_live_topk_and_growing_cpu_history(
                     scores[lane, token] = 10 - rank
             for cache in caches:
                 cache.fill_(-7)
-            if pieces > 1:
+            if pieces > 1 or host_dma:
                 live = [(step + row) % 5 for row in range(request_capacity)]
                 count_storage[:, 0].copy_(torch.tensor(live, dtype=torch.int32, device=device))
             graph.replay()
@@ -267,7 +297,7 @@ def test_one_capture_replays_live_topk_and_growing_cpu_history(
                         value = (
                             -7
                             if sources[lane] is None
-                            or (pieces > 1 and column >= live[lane])
+                            or ((pieces > 1 or host_dma) and column >= live[lane])
                             or token >= sources[lane].total_tokens
                             else offset + token + plane * 100
                         )
@@ -285,12 +315,18 @@ def test_one_capture_replays_live_topk_and_growing_cpu_history(
         invalid = torch.tensor(
             [[0, 12, 13, -1]] * request_capacity, dtype=selected_dtype, device=device
         )
+        def load_invalid():
+            if host_dma:
+                load(invalid)
+            else:
+                transfer.load(invalid, counts, slots)
+
         for cache in caches:
             cache.fill_(-7)
         slots.fill_(-1)
-        transfer.load(invalid, counts, slots)
+        load_invalid()
         slots.fill_(caches[0].shape[0] * 16)
-        transfer.load(invalid, counts, slots)
+        load_invalid()
         torch.npu.synchronize()
         assert all(cache.eq(-7).all().item() for cache in caches)
         slots.copy_(
@@ -303,7 +339,7 @@ def test_one_capture_replays_live_topk_and_growing_cpu_history(
             count_storage[:, 0] = active
             for cache in caches:
                 cache.fill_(-7)
-            transfer.load(invalid, counts, slots)
+            load_invalid()
             torch.npu.synchronize()
             for plane, cache in enumerate(caches):
                 flat = cache.view(-1, cache.shape[-1])

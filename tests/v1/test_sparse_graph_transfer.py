@@ -49,6 +49,56 @@ def make_source(ptrs, counts, total=None):
     )
 
 
+def test_host_dma_descriptor_keeps_real_cpu_pointer_and_physical_tail(
+    transfer_module, monkeypatch
+):
+    path = (
+        Path(__file__).resolve().parents[2]
+        / "lmcache_ascend/v1/npu_connector/host_dma.py"
+    )
+    name = "lmcache_ascend.v1.npu_connector.host_dma"
+    spec = importlib.util.spec_from_file_location(name, path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    monkeypatch.setitem(sys.modules, name, module)
+    t = transfer_module[0].SparseGraphTransfer(
+        tuple(torch.zeros(2, 16, 1, dim, dtype=torch.bfloat16) for dim in (512, 64)),
+        torch.zeros(2, 8, dtype=torch.int64),
+        16,
+        32,
+        2,
+    )
+    t.enable_host_dma()
+    pages = tuple(torch.empty(n * 576, dtype=torch.bfloat16) for n in (16, 13))
+    src = make_source([1234, 5678], [16, 10])
+    src.layers[0].tensors = pages
+    src.host_dma_descriptors, src.host_dma_pointer_loader = None, None
+    src.physical_chunk_token_counts = ((16, 13),)
+    t.bind_batch((None, src), 0)
+    desc = module.source_descriptor(src, 0, 16, 1024, 128)
+    assert t.host_dma_lanes.tolist() == [0, desc.data_ptr()]
+    assert desc.tolist() == [
+        26,
+        16,
+        pages[0].data_ptr(),
+        pages[0].data_ptr() + 16 * 1024,
+        pages[1].data_ptr(),
+        pages[1].data_ptr() + 13 * 1024,
+    ]
+    t.bind_batch((src,), 0, lanes=(0, 1))
+    assert t.host_dma_lanes.tolist() == [desc.data_ptr(), 0]
+    t.clear_source()
+    assert t.host_dma_lanes.tolist() == [0, 0]
+    src.host_dma_descriptors = None
+    src.layers[0].tensors = ()
+    src.host_dma_pointer_loader = Mock(
+        return_value=torch.tensor([[p.data_ptr() for p in pages]])
+    )
+    assert torch.equal(module.source_descriptor(src, 0, 16, 1024, 128), desc)
+    assert torch.equal(module.source_descriptor(src, 0, 16, 1024, 128), desc)
+    src.host_dma_pointer_loader.assert_called_once()
+
+
 def make_transfer(module, capacity=1):
     return module.SparseGraphTransfer(
         (torch.zeros((2, 16, 1, 512)), torch.zeros((2, 16, 1, 64))),
@@ -292,7 +342,9 @@ def test_graph_transfer_wrapper_preserves_default_native_signature():
         *arguments, max_aiv_cores=20, pieces=16, admission=admission, copy_plan=plan
     )
     assert native.call_args_list == [
-        mock_call(*arguments), mock_call(*arguments, 12), mock_call(*arguments, 12, 16),
+        mock_call(*arguments),
+        mock_call(*arguments, 12),
+        mock_call(*arguments, 12, 16),
         mock_call(*arguments, 12, 8, gate),
         mock_call(*arguments, 0, 16, None, admission),
         mock_call(*arguments, 20, 16, None, admission, plan),

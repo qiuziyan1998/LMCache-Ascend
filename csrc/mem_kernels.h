@@ -7,6 +7,8 @@
 #include <torch/extension.h>
 #include <torch/torch.h>
 
+uint32_t sparse_copy_cores(int64_t capacity, int64_t pieces, bool admitted, int64_t max_cores);
+
 namespace kvcache_ops {
 void multi_layer_kv_transfer_kernel(
     kvcache_ops::AscendType type, kvcache_ops::AscendType slotType,
