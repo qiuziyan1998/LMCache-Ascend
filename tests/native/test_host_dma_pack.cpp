@@ -2,18 +2,27 @@
 // c++ -O3 -std=c++17 -pthread tests/native/test_host_dma_pack.cpp \
 //   csrc/graph/host_dma_pack_team.cpp -o /tmp/test_host_dma_pack
 // The optional --bench [rank0-ids.txt] runs without ACL, torch or an NPU.
+// VLLM_ASCEND_SFA_HOST_PACK_THREADS=N compares 1 and N threads (unset: 1/2/4).
 #ifdef NDEBUG
 #undef NDEBUG
 #endif
 #include "../../csrc/graph/host_dma_pack_team.h"
 #include <array>
 #include <cassert>
+#include <cerrno>
 #include <chrono>
+#include <climits>
+#include <cctype>
 #include <cstdio>
+#include <cstdlib>
 #include <fstream>
+#include <memory>
 #include <numeric>
 #include <random>
 #include <string>
+#ifdef __linux__
+#include <sched.h>
+#endif
 
 using namespace lmc::host_dma;
 namespace {
@@ -179,26 +188,54 @@ void locality_control(const std::vector<Row> &base, const std::vector<Pages> &so
               "contiguous_tokens=%.2f scattered_tokens=%.2f\n",
               rotate ? "rotating" : "fixed", median(times[0]), median(times[1]));
 }
-void benchmark(const char *ids_file) {
+std::vector<int> benchmark_limits(const char *setting) {
+  if (!setting) return {1, 2, 4};
+  char *end = nullptr;
+  errno = 0;
+  const long value = std::strtol(setting, &end, 10);
+  if (end == setting || errno == ERANGE || value < 1 || value > INT_MAX) return {};
+  while (std::isspace(static_cast<unsigned char>(*end))) ++end;
+  if (*end) return {};
+  return value == 1 ? std::vector<int>{1} : std::vector<int>{1, static_cast<int>(value)};
+}
+int available_cpus() {
+#ifdef __linux__
+  cpu_set_t allowed;
+  if (sched_getaffinity(0, sizeof(allowed), &allowed) == 0) return std::max(1, CPU_COUNT(&allowed));
+#endif
+  return static_cast<int>(std::max(1U, std::thread::hardware_concurrency()));
+}
+template <class Emit> void print_list(size_t begin, size_t size, Emit emit) {
+  for (size_t i = begin; i < size; ++i) {
+    if (i > begin) std::putchar('/');
+    emit(i);
+  }
+}
+void benchmark(const char *ids_file, const std::vector<int> &limits) {
   std::vector<Pages> sources;
   sources.reserve(3);
   for (int l = 0; l < 3; ++l) sources.emplace_back(lanes, history, 1024, l);
   const auto base = benchmark_rows(ids_file);
   std::array<Storage, 3> out{buffer(base.size()), buffer(base.size()), buffer(base.size())};
   std::array<Storage, 3> ref = out;
-  PackTeam two(2), four(4);
-  std::array<PackTeam *, 3> teams{nullptr, &two, &four};
+  const size_t arms = limits.size();
+  const int cpus = available_cpus();
+  std::vector<std::unique_ptr<PackTeam>> teams(arms);
+  for (size_t i = 1; i < arms; ++i) {
+    const int capacity = std::min(limits[i], cpus);
+    if (capacity > 1) teams[i] = std::make_unique<PackTeam>(capacity);
+  }
   for (bool rotate : {false, true}) {
-    // Use all six orders equally. Each arm sees the same token list in a
+    // Balance every permutation. Each arm sees the same token list in a
     // pair. Exclude initialization, byte comparisons and profile tooling.
-    std::array<std::vector<double>, 3> group_times, first_times;
-    std::array<std::vector<double>, 2> paired;
-    std::array<int, 3> order{0, 1, 2};
+    std::vector<std::vector<double>> group_times(arms), first_times(arms), paired(arms);
+    std::vector<int> order(arms), active_threads(arms);
+    std::iota(order.begin(), order.end(), 0);
+    std::vector<double> elapsed(arms);
     auto rows = base;
     for (int round = -6; round < 24; ++round) {
       int shift = rotate ? ((round + 6) * 512) % history : 0;
       for (size_t i = 0; i < rows.size(); ++i) rows[i].token = (base[i].token + shift) % history;
-      std::array<double, 3> elapsed{};
       std::array<Packet, 3> golden;
       // Validate after the round. Avoid reading/warming the sources with a
       // reference copy before the first experimental arm sees a rotated list.
@@ -209,7 +246,8 @@ void benchmark(const char *ids_file) {
           const auto *tables = sources[l].handles.data();
           const auto got = teams[arm] ? teams[arm]->pack(out[l].data(), rows, tables, k, pe)
                                       : pack(out[l].data(), rows, tables, k, pe);
-          assert(got.rows == 1592 && got.threads == (1 << arm));
+          assert(got.rows == 1592 && got.threads >= 1 && got.threads <= std::min(limits[arm], cpus));
+          active_threads[arm] = got.threads;
           observe_packet(out[l].data());
           golden[l] = got;
           if (!l) first = Clock::now();
@@ -224,23 +262,45 @@ void benchmark(const char *ids_file) {
         const auto expected = pack(ref[l].data(), rows, sources[l].handles.data(), k, pe);
         check_packet(out[l].data(), golden[l], ref[l].data(), expected);
       }
-      if (round >= 0) for (int arm = 1; arm <= 2; ++arm) paired[arm-1].push_back(elapsed[0] - elapsed[arm]);
+      if (round >= 0) for (size_t arm = 1; arm < arms; ++arm) paired[arm].push_back(elapsed[0] - elapsed[arm]);
       std::next_permutation(order.begin(), order.end());
     }
     const auto bytes = header_bytes(base.size()) + base.size() * row_bytes;
-    std::printf("[HOST_PACK] %s rows=1592 wire_bytes/layer=%zu pairs=24 threads=1/2/4 "
-                "A_median_us=%.2f/%.2f/%.2f ABC_median_us=%.2f/%.2f/%.2f "
-                "paired_saved_us_2/4=%+.2f/%+.2f\n",
-                rotate ? "rotating" : "fixed", bytes, median(first_times[0]), median(first_times[1]),
-                median(first_times[2]), median(group_times[0]), median(group_times[1]), median(group_times[2]),
-                median(paired[0]), median(paired[1]));
+    std::printf("[HOST_PACK] %s rows=1592 wire_bytes/layer=%zu pairs=24 threads=", rotate ? "rotating" : "fixed", bytes);
+    print_list(0, arms, [&](size_t i) { std::printf("%d", limits[i]); });
+    std::printf(" active_threads=");
+    print_list(0, arms, [&](size_t i) { std::printf("%d", active_threads[i]); });
+    std::printf(" A_median_us=");
+    print_list(0, arms, [&](size_t i) { std::printf("%.2f", median(first_times[i])); });
+    std::printf(" ABC_median_us=");
+    print_list(0, arms, [&](size_t i) { std::printf("%.2f", median(group_times[i])); });
+    if (arms > 1) {
+      std::printf(" paired_saved_us_");
+      print_list(1, arms, [&](size_t i) { std::printf("%d", limits[i]); });
+      std::putchar('=');
+      print_list(1, arms, [&](size_t i) { std::printf("%+.2f", median(paired[i])); });
+    }
+    std::putchar('\n');
     locality_control(base, sources, out, rotate);
   }
 }
 } // namespace
 int main(int argc, char **argv) {
-  check_ranges();
-  if (argc == 1) return 0;
+  if (argc == 1) {
+    assert((benchmark_limits(nullptr) == std::vector<int>{1, 2, 4}));
+    assert((benchmark_limits("1") == std::vector<int>{1}));
+    assert((benchmark_limits("3") == std::vector<int>{1, 3}));
+    for (const char *value : {"", "0", "-1", "4x", "99999999999999999999"})
+      assert(benchmark_limits(value).empty());
+    check_ranges();
+    return 0;
+  }
   if (std::string(argv[1]) != "--bench" || argc > 3) return 2;
-  benchmark(argc == 3 ? argv[2] : nullptr);
+  const auto limits = benchmark_limits(std::getenv("VLLM_ASCEND_SFA_HOST_PACK_THREADS"));
+  if (limits.empty()) {
+    std::fputs("VLLM_ASCEND_SFA_HOST_PACK_THREADS must be a positive integer\n", stderr);
+    return 2;
+  }
+  check_ranges();
+  benchmark(argc == 3 ? argv[2] : nullptr, limits);
 }
