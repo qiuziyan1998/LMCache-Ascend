@@ -2,6 +2,7 @@
 #include "host_dma.h"
 #if LMC_HAS_SFA_HOST_DMA
 #include "host_dma_pack_team.h"
+#include "host_dma_direct.h"
 #include <acl/acl_rt.h>
 #include <chrono>
 #include <condition_variable>
@@ -38,6 +39,33 @@ struct Timer {
   Timer(const Timer &) = delete;
   Timer &operator=(const Timer &) = delete;
 };
+size_t submit_direct(DirectBatch &batch, aclrtStream stream, int32_t device, bool &batch_supported) {
+  if (batch.src.empty()) return 0;
+  size_t calls = 0;
+#if LMC_HAS_SFA_BATCH_DMA
+  if (batch_supported) {
+    aclrtMemcpyBatchAttr attr{};
+    attr.srcLoc.type = ACL_MEM_LOCATION_TYPE_HOST;
+    attr.dstLoc.type = ACL_MEM_LOCATION_TYPE_DEVICE;
+    attr.dstLoc.id = static_cast<uint32_t>(device);
+    size_t first = 0, failed = SIZE_MAX;
+    ++calls;
+    const auto rc = aclrtMemcpyBatchAsync(batch.dst.data(), batch.sizes.data(), batch.src.data(), batch.sizes.data(),
+                                          batch.sizes.size(), &attr, &first, 1, &failed, stream);
+    if (rc == ACL_SUCCESS) return calls;
+    // Some HDKs decline batch submission. Reissuing even a partial prefix
+    // is safe: these writes are disjoint, idempotent and precede publication
+    // on the same stream. The sources stay pinned until the graph-side join.
+    std::fprintf(stderr, "SFA direct DMA: batch rc=%d descriptor=%zu; using per-range H2D on this arena\n",
+                 int(rc), failed);
+    batch_supported = false;
+  }
+#endif
+  for (size_t i = 0; i < batch.sizes.size(); ++i)
+    check(aclrtMemcpyAsync(batch.dst[i], batch.sizes[i], batch.src[i], batch.sizes[i],
+                           ACL_MEMCPY_HOST_TO_DEVICE, stream), "direct KV H2D");
+  return calls + batch.sizes.size();
+}
 } // namespace
 struct Job::Timing {
   explicit Timing(int layers) : begin(layers), end(layers) {}
@@ -48,9 +76,13 @@ struct Arena::Impl {
   int max_lanes, max_width, max_layers, k_bytes, pe_bytes;
   void *stage, *ready_word;
   size_t stage_size, table_stride;
-  Pinned ids, counts, tables;
+  Pinned ids, counts, tables, slots;
   std::vector<Pinned> packets;
   std::vector<Row> rows;
+  std::vector<uint8_t> valid;
+  std::vector<DirectBatch> batches;
+  int32_t device = 0;
+  bool batch_supported = true;
   aclrtContext context = nullptr;
   aclrtStream dma = nullptr;
   std::thread worker;
@@ -65,7 +97,8 @@ struct Arena::Impl {
         stage(reinterpret_cast<void *>(data)), ready_word(reinterpret_cast<void *>(ready)),
         stage_size(0), table_stride(0),
         packets(layers) {
-    if (!data || !ready || k <= 0 || pe <= 0 || k % 32 || pe % 32 ||
+    if (!ready || k <= 0 || pe <= 0 || k % 32 || pe % 32 ||
+        (!data && (k % 64 || pe % 64)) ||
         lanes < 1 || width < 1 || layers < 1 || int64_t(lanes) * width >= INT32_MAX / 8 ||
         int64_t(k) + pe >= INT32_MAX)
       throw std::invalid_argument("invalid host DMA arena geometry");
@@ -75,6 +108,13 @@ struct Arena::Impl {
     ids.allocate(n * sizeof(int64_t));
     counts.allocate(size_t(lanes) * sizeof(int32_t));
     tables.allocate(table_stride * layers);
+    if (!stage) {
+      stage_size = n * (k + pe);
+      slots.allocate(n * sizeof(int64_t));
+      valid.resize(n);
+      batches.resize(layers);
+      check(aclrtGetDevice(&device), "get DMA destination device");
+    }
     for (auto &p : packets) p.allocate(stage_size);
     rows.reserve(n);
     check(aclrtGetCurrentContext(&context), "get context");
@@ -137,11 +177,26 @@ int Arena::stream_id() const {
 }
 Job::Job(std::shared_ptr<Arena> a, int n, int w, int l, bool stats, std::shared_ptr<PackTeam> team)
     : arena(std::move(a)), pack_team(std::move(team)), lanes(n), width(w), layers(l), diagnostics(stats),
-      sample(stats && l > 0 && l <= 64 ? 2 + 5 * l : 0) {
+      sample(stats && l > 0 && l <= 64 ? 2 + 5 * l : 0), ranges(stats && l > 0 && l <= 64 ? l : 0),
+      submissions(ranges.size()) {
   auto &s = *arena->impl;
   if (n < 1 || n > s.max_lanes || w < 1 || w > s.max_width || l < 1 || l > s.max_layers)
     throw std::invalid_argument("host DMA job exceeds arena capacity");
   if (diagnostics) timing = std::make_unique<Timing>(l);
+}
+void Job::set_destinations(const std::vector<uintptr_t> &k, const std::vector<uintptr_t> &pe,
+                           const std::vector<int64_t> &capacities, int k_bytes, int pe_bytes) {
+  auto &s = *arena->impl;
+  if (s.stage || index_bytes || k.size() != size_t(layers) || pe.size() != k.size() ||
+      capacities.size() != k.size() || k_bytes != s.k_bytes || pe_bytes != s.pe_bytes)
+    throw std::invalid_argument("invalid direct scratch destination geometry");
+  for (int i = 0; i < layers; ++i) {
+    if (!k[i] || !pe[i] || k[i] % 64 || pe[i] % 64 || capacities[i] <= 0)
+      throw std::invalid_argument("invalid direct scratch plane");
+  }
+  dst_k = k;
+  dst_pe = pe;
+  slot_counts = capacities;
 }
 Job::~Job() {
   auto &s = *arena->impl;
@@ -160,18 +215,28 @@ void Job::notify(void *cookie) {
   s.wake.notify_all();
 }
 void Job::begin(uintptr_t stream, uintptr_t selected, int bytes, uintptr_t counts,
-                const std::vector<uintptr_t> &tables) {
+                const std::vector<uintptr_t> &tables, uintptr_t slots, int slot_width) {
+  auto &s = *arena->impl;
   if ((bytes != 4 && bytes != 8) || !selected || !counts || int(tables.size()) != layers ||
-      (index_bytes && index_bytes != bytes))
+      (index_bytes && index_bytes != bytes) || (s.stage && slots) ||
+      (!s.stage && (!slots || dst_k.empty() || (slot_width != 4 && slot_width != 8))) ||
+      (slot_bytes && slot_width != slot_bytes))
     throw std::invalid_argument("invalid host DMA graph payload");
   if (!index_bytes) index_bytes = bytes;
-  auto &s = *arena->impl;
+  if (!slot_bytes) slot_bytes = slot_width;
   auto st = reinterpret_cast<aclrtStream>(stream);
   auto download = [&](void *dst, uintptr_t src, size_t n) {
     check(aclrtMemcpyAsync(dst, n, reinterpret_cast<void *>(src), n, ACL_MEMCPY_DEVICE_TO_HOST, st), "metadata D2H");
   };
   check(aclrtValueWrite(s.ready_word, 0, 0, st), "reset ready");
   download(s.ids.ptr, selected, size_t(lanes) * width * bytes);
+  // MindStudio can split one logical memcpy into several DMA tasks. A
+  // diagnostic-only marker separates the ID payload from counts and handles.
+  if (diagnostics) check(aclrtValueWrite(s.ready_word, 0, 0, st), "mark end of miss-ID D2H");
+  if (slots) {
+    download(s.slots.ptr, slots, size_t(lanes) * width * slot_width);
+    if (diagnostics) check(aclrtValueWrite(s.ready_word, 0, 0, st), "mark end of slot-map D2H");
+  }
   download(s.counts.ptr, counts, size_t(lanes) * 4);
   for (int i = 0; i < layers; ++i) download(s.table(i), tables.at(i), size_t(lanes) * sizeof(uintptr_t));
   check(aclrtLaunchHostFunc(st, &Job::notify, this), "capture plan notification");
@@ -186,6 +251,10 @@ void Job::run() {
     select_rows(s.rows, static_cast<const int32_t *>(s.ids.ptr), counts, lanes, width);
   else
     select_rows(s.rows, static_cast<const int64_t *>(s.ids.ptr), counts, lanes, width);
+  if (!s.stage) {
+    if (slot_bytes == 4) order_by_slot(s.rows, static_cast<const int32_t *>(s.slots.ptr));
+    else order_by_slot(s.rows, static_cast<const int64_t *>(s.slots.ptr));
+  }
   int64_t before_pack = diagnostics ? now_ns() : 0;
   if (diagnostics) {
     sample[0] = (start - notified_ns) / 1000.;
@@ -194,17 +263,37 @@ void Job::run() {
   for (int i = 0; i < layers; ++i) {
     auto data = static_cast<uint8_t *>(s.packets[i].ptr);
     const auto *tables = static_cast<const uintptr_t *>(s.table(i));
-    const auto packet = pack_team ? pack_team->pack(data, s.rows, tables, s.k_bytes, s.pe_bytes)
-                                  : pack(data, s.rows, tables, s.k_bytes, s.pe_bytes);
+    Packet packet{};
+    if (s.stage) {
+      packet = pack_team ? pack_team->pack(data, s.rows, tables, s.k_bytes, s.pe_bytes)
+                         : pack(data, s.rows, tables, s.k_bytes, s.pe_bytes);
+    } else {
+      if (pack_team) {
+        packet = pack_team->pack(data, s.rows, tables, s.k_bytes, s.pe_bytes, s.valid.data(), slot_counts[i]);
+      } else {
+        const int n = pack_planes_range(data, data + s.rows.size()*s.k_bytes, s.valid.data(), s.rows, 0,
+                                        s.rows.size(), tables, s.k_bytes, s.pe_bytes, slot_counts[i]);
+        packet = {size_t(n) * (s.k_bytes + s.pe_bytes), n, 1};
+      }
+      auto &batch = s.batches[i];
+      if (!batch.prepare(s.rows, s.valid.data(), data, dst_k[i], dst_pe[i], s.k_bytes, s.pe_bytes))
+        throw std::runtime_error("conflicting host DMA rows for one physical scratch slot");
+      // A duplicate idempotent destination produces only one wire row.
+      packet.rows = static_cast<int>(batch.wire_rows);
+      packet.bytes = batch.wire_rows * (s.k_bytes + s.pe_bytes);
+    }
     const int64_t packed = diagnostics ? now_ns() : 0;
-    auto *dest = static_cast<uint8_t *>(s.stage) + i * s.stage_size;
     if (timing) check(aclrtRecordEvent(timing->begin[i].event, s.dma), "time H2D begin");
     const int64_t submit = diagnostics ? now_ns() : 0;
-    if (packet.rows) {
+    size_t calls = packet.rows ? 1 : 0;
+    if (!s.stage) {
+      calls = submit_direct(s.batches[i], s.dma, s.device, s.batch_supported);
+    } else if (packet.rows) {
+      auto *dest = static_cast<uint8_t *>(s.stage) + i * s.stage_size;
       check(aclrtMemcpyAsync(dest, s.stage_size, data, packet.bytes, ACL_MEMCPY_HOST_TO_DEVICE, s.dma), "KV H2D");
     } else {
       // A zero row count also invalidates any header left by the preceding replay.
-      check(aclrtValueWrite(dest, 0, 0, s.dma), "publish empty packet");
+      check(aclrtValueWrite(static_cast<uint8_t *>(s.stage) + i * s.stage_size, 0, 0, s.dma), "publish empty packet");
     }
     if (diagnostics) {
       const auto p = 2 + 4 * i;
@@ -213,6 +302,8 @@ void Job::run() {
       sample[p + 2] = packet.rows;
       sample[p + 3] = packet.rows ? static_cast<double>(packet.bytes) : 0.;
       sample[2 + 4 * layers + i] = packet.threads;
+      ranges[i] = s.stage ? size_t(packet.rows != 0) : s.batches[i].sizes.size();
+      submissions[i] = calls;
     }
     if (timing) check(aclrtRecordEvent(timing->end[i].event, s.dma), "time H2D end");
     check(aclrtValueWrite(s.ready_word, i + 1, 0, s.dma), "publish layer");
@@ -230,6 +321,14 @@ std::vector<double> Job::last_sample() const {
   // via a CPU mutex as well (a device event is not a C++ thread memory fence).
   std::lock_guard<std::mutex> lock(sample_mutex);
   return sample;
+}
+std::vector<size_t> Job::dma_ranges() const {
+  std::lock_guard<std::mutex> lock(sample_mutex);
+  return ranges;
+}
+std::vector<size_t> Job::h2d_api_calls() const {
+  std::lock_guard<std::mutex> lock(sample_mutex);
+  return submissions;
 }
 std::vector<double> Job::h2d_time_us() const {
   std::vector<double> values;

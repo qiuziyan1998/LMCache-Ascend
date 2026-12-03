@@ -15,7 +15,8 @@ public:
   PackTeam(const PackTeam &) = delete;
   PackTeam &operator=(const PackTeam &) = delete;
   Packet pack(uint8_t *out, const std::vector<Row> &rows,
-              const uintptr_t *tables, int k_bytes, int pe_bytes);
+              const uintptr_t *tables, int k_bytes, int pe_bytes,
+              uint8_t *valid = nullptr, int64_t slot_count = 0);
 private:
   struct Work {
     uint8_t *data;
@@ -23,6 +24,8 @@ private:
     const std::vector<Row> &rows;
     const uintptr_t *tables;
     int k_bytes, pe_bytes, threads;
+    uint8_t *valid;
+    int64_t slot_count;
     size_t boundary(int slice) const { return rows.size() * slice / threads; }
   };
   void stop();

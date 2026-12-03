@@ -100,6 +100,46 @@ def test_host_dma_pool_shares_helpers_and_obeys_rank_affinity(
         host_dma_module.HostDmaPool(0)
 
 
+def test_direct_scratch_downloads_slots_and_joins_without_a_scatter(
+    host_dma_module, monkeypatch
+):
+    native = Mock()
+    package = ModuleType("lmcache_ascend")
+    package.c_ops = native
+    monkeypatch.setitem(sys.modules, "lmcache_ascend", package)
+    pool = host_dma_module.HostDmaPool(1)
+    stream = object()
+    edges = [
+        SimpleNamespace(
+            stream=stream,
+            transfer=Mock(request_capacity=2, host_dma_lanes=torch.zeros(2)),
+            destinations=tuple(torch.empty(3, 8, 1, d) for d in (512, 64)),
+        )
+        for _ in range(4)
+    ]
+    group = pool.group(edges, 8, direct=True)
+    assert group.storage[0].numel() == 0
+    ids = torch.zeros(2, 8, dtype=torch.int32)
+    counts = torch.zeros(2, dtype=torch.int32)
+    slots = ids.long()
+    group.begin((ids, counts, slots))
+    group.job.begin_direct.assert_called_once_with(
+        ids.data_ptr(), 4, counts.data_ptr(), group.handles, slots.data_ptr(), 8
+    )
+    k, pe = group.job.set_destinations.call_args.args
+    assert [v.data_ptr() for v in k] == [e.destinations[0].data_ptr() for e in edges]
+    assert [v.data_ptr() for v in pe] == [e.destinations[1].data_ptr() for e in edges]
+    for i, edge in enumerate(edges):
+        group.complete_layer(i, edge)
+    assert [call.args for call in group.job.wait_layer.call_args_list] == [
+        (0,),
+        (1,),
+        (2,),
+        (3,),
+    ]
+    group.job.scatter.assert_not_called()
+
+
 def test_host_dma_descriptor_keeps_real_cpu_pointer_and_physical_tail(
     transfer_module, host_dma_module
 ):

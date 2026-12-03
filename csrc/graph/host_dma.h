@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
+#include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <mutex>
@@ -28,22 +29,29 @@ public:
   ~Job();
   // All addresses are stable for the lifetime of the captured graph.
   void begin(uintptr_t stream, uintptr_t ids, int index_bytes, uintptr_t counts,
-             const std::vector<uintptr_t> &lane_tables);
+             const std::vector<uintptr_t> &lane_tables, uintptr_t slots = 0, int slot_bytes = 0);
+  void set_destinations(const std::vector<uintptr_t> &k, const std::vector<uintptr_t> &pe,
+                        const std::vector<int64_t> &capacities, int k_bytes, int pe_bytes);
   void wait(uintptr_t stream, int layer);
   std::vector<double> last_sample() const;
   std::vector<double> h2d_time_us() const;
+  std::vector<size_t> dma_ranges() const;
+  std::vector<size_t> h2d_api_calls() const;
 private:
   friend struct Arena::Impl;
   static void notify(void *cookie);
   void run();
   std::shared_ptr<Arena> arena;
   std::shared_ptr<PackTeam> pack_team;
-  int lanes, width, layers, index_bytes = 0;
+  int lanes, width, layers, index_bytes = 0, slot_bytes = 0;
+  std::vector<uintptr_t> dst_k, dst_pe;
+  std::vector<int64_t> slot_counts;
   bool diagnostics;
   int64_t notified_ns = 0;
   mutable std::mutex sample_mutex;
   struct Timing;
   std::unique_ptr<Timing> timing;
   std::vector<double> sample;
+  std::vector<size_t> ranges, submissions;
 };
 } // namespace lmc::host_dma

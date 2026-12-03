@@ -258,14 +258,15 @@ PYBIND11_MODULE(c_ops, m) {
         TORCH_CHECK(n > 0 && w > 0 && rows < INT32_MAX / 8 && k > 0 && pe > 0 &&
                     int64_t(k) + pe < INT32_MAX && stage.scalar_type() == at::kByte &&
                     stage.dim() == 2 && stage.size(0) == l &&
-                    stage.size(1) == (((rows + 2) * 4 + 63) / 64 * 64 + rows * (int64_t(k) + pe) + 63) / 64 * 64 &&
+                    (stage.size(1) == 0 ||
+                     stage.size(1) == (((rows + 2) * 4 + 63) / 64 * 64 + rows * (int64_t(k) + pe) + 63) / 64 * 64) &&
                     words.scalar_type() == at::kLong && words.numel() >= 1 && stage.is_contiguous() &&
                     words.is_contiguous() && stage.device().is_privateuseone() && stage.device() == words.device() &&
                     !(reinterpret_cast<uintptr_t>(words.data_ptr()) % 64) &&
                     !(reinterpret_cast<uintptr_t>(stage.data_ptr()) % 64), "invalid host DMA staging storage");
         c10::OptionalDeviceGuard guard(device_of(stage));
         auto flag = reinterpret_cast<uintptr_t>(words.data_ptr());
-        return std::make_shared<Arena>(n, w, l, k, pe, reinterpret_cast<uintptr_t>(stage.data_ptr()), flag);
+        return std::make_shared<Arena>(n, w, l, k, pe, stage.numel() ? reinterpret_cast<uintptr_t>(stage.data_ptr()) : 0, flag);
       }), py::keep_alive<1, 7>(), py::keep_alive<1, 8>())
       .def("stream_id", &Arena::stream_id);
   py::class_<Job>(m, "HostDmaJob")
@@ -275,6 +276,36 @@ PYBIND11_MODULE(c_ops, m) {
       .def("begin", [](Job &j, uintptr_t ids, int bytes, uintptr_t counts, const std::vector<uintptr_t> &tables) {
         j.begin(reinterpret_cast<uintptr_t>(c10_npu::getCurrentNPUStream().stream()), ids, bytes, counts, tables);
       })
+      .def("set_destinations", [](Job &j, const std::vector<torch::Tensor> &ks, const std::vector<torch::Tensor> &pes) {
+        TORCH_CHECK(!ks.empty() && ks.size() == pes.size(), "missing direct scratch planes");
+        std::vector<uintptr_t> k, pe;
+        std::vector<int64_t> capacities;
+        int k_bytes = 0, pe_bytes = 0;
+        for (size_t i = 0; i < ks.size(); ++i) {
+          const auto &a = ks[i], &b = pes[i];
+          TORCH_CHECK(a.dim() == 4 && b.dim() == 4 && a.device().is_privateuseone() &&
+                      a.device() == ks[0].device() && b.device() == a.device() && a.is_contiguous() && b.is_contiguous() &&
+                      a.size(0) == b.size(0) && a.size(1) == b.size(1), "invalid direct KV destination layout");
+          const auto ka = a.size(2)*a.size(3)*a.element_size(), pb = b.size(2)*b.size(3)*b.element_size();
+          TORCH_CHECK(ka > 0 && ka < INT32_MAX && pb > 0 && pb < INT32_MAX &&
+                      (!i || (ka == k_bytes && pb == pe_bytes)), "direct KV row sizes differ");
+          k_bytes = ka; pe_bytes = pb;
+          k.push_back(reinterpret_cast<uintptr_t>(a.data_ptr()));
+          pe.push_back(reinterpret_cast<uintptr_t>(b.data_ptr()));
+          capacities.push_back(a.size(0)*a.size(1));
+        }
+        j.set_destinations(k, pe, capacities, k_bytes, pe_bytes);
+      }, py::keep_alive<1, 2>(), py::keep_alive<1, 3>())
+      .def("begin_direct", [](Job &j, uintptr_t ids, int bytes, uintptr_t counts, const std::vector<uintptr_t> &tables,
+                              uintptr_t slots, int slot_bytes) {
+        j.begin(reinterpret_cast<uintptr_t>(c10_npu::getCurrentNPUStream().stream()), ids, bytes, counts, tables,
+                slots, slot_bytes);
+      })
+      .def("wait_layer", [](Job &j, int layer) {
+        j.wait(reinterpret_cast<uintptr_t>(c10_npu::getCurrentNPUStream().stream()), layer);
+      })
+      .def("dma_ranges", &Job::dma_ranges)
+      .def("h2d_api_calls", &Job::h2d_api_calls)
       .def("scatter", [](Job &j, int layer, int64_t limit, torch::Tensor stage, torch::Tensor slots,
                          torch::Tensor k, torch::Tensor pe) {
         TORCH_CHECK(k.dim() == 4 && pe.dim() == 4 && stage.scalar_type() == at::kByte &&

@@ -97,6 +97,15 @@ else()
       #include <acl/acl_rt.h>
       int main() { (void)sizeof(&aclrtLaunchHostFunc); return ACL_STREAM_WAIT_VALUE_EQ; }
     ]] LMC_HAS_HOST_FUNC)
+    check_cxx_source_compiles([[
+      #include <acl/acl_rt.h>
+      int main() {
+        aclrtMemcpyBatchAttr attrs{};
+        attrs.srcLoc.type = ACL_MEM_LOCATION_TYPE_HOST;
+        (void)sizeof(&aclrtMemcpyBatchAsync);
+        return 0;
+      }
+    ]] LMC_HAS_SFA_BATCH_DMA)
     cmake_pop_check_state()
     if(LMC_HAS_SFA_STREAM_VALUES)
       if(LMC_HAS_HOST_FUNC)
@@ -104,6 +113,9 @@ else()
         target_sources(c_ops PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/csrc/graph/host_dma_pack_team.cpp)
         target_link_libraries(c_ops PRIVATE Threads::Threads)
         target_compile_definitions(c_ops PRIVATE LMC_HAS_SFA_HOST_DMA=1)
+        if(LMC_HAS_SFA_BATCH_DMA)
+          target_compile_definitions(c_ops PRIVATE LMC_HAS_SFA_BATCH_DMA=1)
+        endif()
       endif()
       target_compile_definitions(c_ops PRIVATE LMC_HAS_SFA_STREAM_VALUES=1)
       target_link_libraries(c_ops PRIVATE "${LMC_ACL_RT}")

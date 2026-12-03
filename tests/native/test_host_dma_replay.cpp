@@ -55,9 +55,11 @@ struct Stream {
 };
 static std::mutex flag_lock;
 static std::condition_variable flag_changed;
+static bool reject_batch = false;
 int aclrtMallocHost(void **p, size_t n) { *p = std::malloc(n); return *p ? 0 : 1; }
 int aclrtFreeHost(void *p) { std::free(p); return 0; }
 int aclrtGetCurrentContext(void **p) { *p = nullptr; return 0; }
+int aclrtGetDevice(int32_t *p) { *p = 0; return 0; }
 int aclrtSetCurrentContext(void *) { return 0; }
 int aclrtCreateStream(void **p) { *p = new Stream; return 0; }
 int aclrtDestroyStream(void *p) { delete static_cast<Stream *>(p); return 0; }
@@ -88,6 +90,20 @@ int aclrtLaunchHostFunc(void *s, void (*f)(void *), void *arg) {
   static_cast<Stream *>(s)->add([=] { f(arg); });
   return 0;
 }
+int aclrtMemcpyBatchAsync(void **dst, size_t *cap, void **src, size_t *sizes, size_t n,
+                          aclrtMemcpyBatchAttr *attrs, size_t *start, size_t na, size_t *fail, void *s) {
+  assert(n && na == 1 && start[0] == 0 && attrs->srcLoc.type == ACL_MEM_LOCATION_TYPE_HOST);
+  assert(attrs->dstLoc.type == ACL_MEM_LOCATION_TYPE_DEVICE && attrs->dstLoc.id == 0);
+  *fail = SIZE_MAX;
+  if (reject_batch) {
+    // Exercise a partially submitted batch. The worker must publish only
+    // after resubmitting the full set on this stream.
+    aclrtMemcpyAsync(dst[0], cap[0], src[0], sizes[0], ACL_MEMCPY_HOST_TO_DEVICE, s);
+    return ACL_ERROR_FEATURE_UNSUPPORTED;
+  }
+  for (size_t i = n; i-- > 0;) aclrtMemcpyAsync(dst[i], cap[i], src[i], sizes[i], ACL_MEMCPY_HOST_TO_DEVICE, s);
+  return 0;
+}
 using Stamp = std::chrono::steady_clock::time_point;
 int aclrtCreateEventWithFlag(void **p, int) { *p = new Stamp; return 0; }
 int aclrtDestroyEvent(void *e) { delete static_cast<Stamp *>(e); return 0; }
@@ -100,15 +116,15 @@ int aclrtEventElapsedTime(float *ms, void *start, void *end) {
   return 0;
 }
 
-template <class Index, int W = 5, int steps = 100> void replays() {
+template <class Index, int W = 5, int steps = 100, bool direct = false, class Slot = int64_t> void replays() {
   using namespace lmc::host_dma;
-  constexpr int L = 3, R = 2, K = 1024, P = 128, chunk = 4;
+  constexpr int L = direct ? 4 : 3, R = 2, K = 1024, P = 128, chunk = 4, capacity = R*W + 4;
   const auto stride = header_bytes(R * W) + R * W * (K + P);
   std::vector<uint8_t> stage(L * stride);
   uint64_t ready = 0;
   Stream side;
   auto st = reinterpret_cast<uintptr_t>(&side);
-  auto arena = std::make_shared<Arena>(R, W, L, K, P, (uintptr_t)stage.data(), (uintptr_t)&ready);
+  auto arena = std::make_shared<Arena>(R, W, L, K, P, direct ? 0 : (uintptr_t)stage.data(), (uintptr_t)&ready);
   auto team = std::make_shared<PackTeam>(4);
   Job job(arena, R, W, L, true, team);
   std::array<std::array<std::array<uint8_t, 8*(K+P)>, R>, L> pages{};
@@ -116,8 +132,17 @@ template <class Index, int W = 5, int steps = 100> void replays() {
   uintptr_t handles[L][R]{};
   std::vector<uintptr_t> tables;
   Index ids[R*W]{};
+  Slot slots[R*W]{};
+  std::array<std::vector<uint8_t>, L> k_storage, pe_storage;
+  std::vector<uintptr_t> dst_k, dst_pe;
   int32_t counts[R]{};
   for (int l=0; l<L; ++l) {
+    if (direct) {
+      k_storage[l].resize(capacity*K + 63);
+      pe_storage[l].resize(capacity*P + 63);
+      dst_k.push_back(((uintptr_t)k_storage[l].data()+63) & ~uintptr_t{63});
+      dst_pe.push_back(((uintptr_t)pe_storage[l].data()+63) & ~uintptr_t{63});
+    }
     tables.push_back((uintptr_t)handles[l]);
     for (int r=0; r<R; ++r) {
       auto *d=desc[l][r];
@@ -132,30 +157,53 @@ template <class Index, int W = 5, int steps = 100> void replays() {
       }
     }
   }
+  if (direct) job.set_destinations(dst_k, dst_pe, std::vector<int64_t>(L, capacity), K, P);
   side.capture = true;
-  job.begin(st, (uintptr_t)ids, sizeof(Index), (uintptr_t)counts, tables);
+  job.begin(st, (uintptr_t)ids, sizeof(Index), (uintptr_t)counts, tables,
+            direct ? (uintptr_t)slots : 0, direct ? sizeof(Slot) : 0);
   for (int l=0; l<L; ++l) {
     job.wait(st,l);
     side.add([&,l] {
       const auto *data=stage.data()+l*stride;
       const auto *h=reinterpret_cast<const int32_t *>(data);
       int n=0;
+      std::vector<int> expected(direct ? capacity : 0, -1);
       for (int r=0; r<R; ++r) for (int col=0; col<std::min(counts[r],W); ++col) {
         const int flat=r*W+col;
         if (!handles[l][r] || ids[flat]<0 || ids[flat]>=7) continue;
-        assert(h[2+n]==flat);
-        const auto *p=data+h[1]+n++*(K+P);
         const int v=30*l+10*r+int(ids[flat]);
-        assert(std::all_of(p,p+K,[&](int x){return x==v;}));
-        assert(std::all_of(p+K,p+K+P,[&](int x){return x==v+120;}));
+        if (direct) {
+          if (slots[flat] >= 0 && slots[flat] < capacity) expected[slots[flat]] = v;
+        } else {
+          assert(h[2+n]==flat);
+          const auto *p=data+h[1]+n++*(K+P);
+          assert(std::all_of(p,p+K,[&](int x){return x==v;}));
+          assert(std::all_of(p+K,p+K+P,[&](int x){return x==v+120;}));
+        }
       }
-      assert(h[0]==n);
+      if (direct) {
+        for (int i=0; i<capacity; ++i) {
+          const uint8_t *pk=(uint8_t *)dst_k[l]+i*K, *pp=(uint8_t *)dst_pe[l]+i*P;
+          const int k=expected[i] < 0 ? 0xa5 : expected[i], pe=expected[i] < 0 ? 0x5a : expected[i]+120;
+          assert(std::all_of(pk,pk+K,[=](int x){return x==k;}));
+          assert(std::all_of(pp,pp+P,[=](int x){return x==pe;}));
+        }
+      } else assert(h[0]==n);
     });
   }
   side.capture=false;
   for (int step=0; step<steps; ++step) {
     side.add([&,step] {
       for (int i=0;i<R*W;++i) ids[i]=Index((step+3*i)%11-2);
+      if (direct) {
+        for (int i=0; i<R*W; ++i)
+          slots[i] = i % 31 == 2 ? Slot(-1) : i % 31 == 4 ? Slot(capacity) :
+                     Slot((step % 2 ? capacity-i : i+step) % capacity);
+        for (int l=0; l<L; ++l) {
+          std::memset((void *)dst_k[l],0xa5,capacity*K);
+          std::memset((void *)dst_pe[l],0x5a,capacity*P);
+        }
+      }
       if constexpr(sizeof(Index)==8) ids[0]=Index(INT64_C(1)<<40);
       counts[0]=W > 5 && step%3 ? W : step%6; counts[1]=(step%4==0)?-1:W+3;
       for(int l=0;l<L;++l) for(int r=0;r<R;++r) handles[l][r]=step%7==0?0:(uintptr_t)desc[l][r];
@@ -164,12 +212,17 @@ template <class Index, int W = 5, int steps = 100> void replays() {
   }
   side.drain();
   const auto sample = job.last_sample();
-  assert(sample.size() == 17);
-  for (int i = 14; i < 17; ++i) assert(sample[i] == (W > 5 ? 4 : 1));
+  assert(sample.size() == 2+5*L);
+  for (int i=2+4*L; i<2+5*L; ++i) assert(sample[i] == (W > 5 ? 4 : 1));
   for (auto us : job.h2d_time_us()) assert(us >= 0);
 }
 int main() {
   replays<int32_t>(); replays<int64_t>();
   replays<int32_t, 1536, 12>(); replays<int64_t, 1536, 12>();
-  std::puts("PASS 224 asynchronous replays, 672 layer payloads, single- and four-thread bit-exact K/PE");
+  replays<int32_t, 5, 32, true>();
+  reject_batch = true;
+  replays<int64_t, 5, 32, true, int32_t>();
+  reject_batch = false;
+  replays<int32_t, 1536, 12, true>();
+  std::puts("PASS staged and direct four-layer asynchronous replays, bit-exact K/PE and untouched scratch holes");
 }

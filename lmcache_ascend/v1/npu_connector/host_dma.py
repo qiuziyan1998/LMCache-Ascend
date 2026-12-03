@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""CPU address metadata and reusable staging for grouped sparse decode DMA."""
+"""CPU source tables, pinned packing arenas and final KV destinations for decode DMA."""
 
 import os
 
@@ -72,7 +72,7 @@ def source_descriptor(source, layer_id, chunk_size, k_bytes, pe_bytes):
 
 
 class HostDmaPool:
-    """All groups on the worker's one graph copy stream reuse the same staging."""
+    """Reuse packing arenas across groups ordered on the worker's graph-side FIFO."""
 
     def __init__(self, pack_threads=4):
         if pack_threads < 1:
@@ -93,7 +93,9 @@ class HostDmaPool:
         self.stream = None
         self.pack_team = None
 
-    def group(self, edges, width, *, diagnostics=False, single_thread_pack=False):
+    def group(
+        self, edges, width, *, diagnostics=False, single_thread_pack=False, direct=False
+    ):
         from lmcache_ascend import c_ops
 
         if not hasattr(c_ops, "HostDmaArena"):
@@ -105,7 +107,9 @@ class HostDmaPool:
                 raise RuntimeError(
                     "rebuild LMCache-Ascend to enable parallel host DMA packing"
                 )
-            self.pack_team = c_ops.HostDmaPackTeam(self.pack_threads, self.size_adaptive)
+            self.pack_team = c_ops.HostDmaPackTeam(
+                self.pack_threads, self.size_adaptive
+            )
         k, pe = edges[0].destinations
         if self.stream is not None and self.stream != edges[0].stream:
             raise ValueError("host DMA staging must be ordered on one graph-side FIFO")
@@ -134,14 +138,15 @@ class HostDmaPool:
         # Geometric capacities bound scratch across capture shapes. Groups
         # sharing a bucket consume one HBM arena, irrespective of model depth.
         capacity = 1 << (lanes - 1).bit_length()
-        layer_capacity = max(3, len(edges))
-        key = (device, capacity, width, layer_capacity, sizes)
+        layer_capacity = len(edges) if direct else max(3, len(edges))
+        key = (device, capacity, width, layer_capacity, sizes, direct)
         suitable = [
             key0
             for key0 in self.arenas
             if key0[0] == device
             and key0[2] == width
             and key0[4] == sizes
+            and key0[5] == direct
             and key0[1] >= lanes
             and key0[3] >= len(edges)
         ]
@@ -152,7 +157,9 @@ class HostDmaPool:
             header = ((n + 2) * 4 + 63) // 64 * 64
             stride = (header + n * sum(sizes) + 63) // 64 * 64
             stage = torch.empty(
-                (layer_capacity, stride), dtype=torch.uint8, device=device
+                (layer_capacity, 0 if direct else stride),
+                dtype=torch.uint8,
+                device=device,
             )
             words = torch.empty(1, dtype=torch.int64, device=device)
             arena = c_ops.HostDmaArena(
@@ -160,19 +167,26 @@ class HostDmaPool:
             )
             self.arenas[key] = (stage, words, arena)
         team = None if single_thread_pack else self.pack_team
-        return HostDmaGroup(self.arenas[key], edges, lanes, width, diagnostics, team)
+        return HostDmaGroup(
+            self.arenas[key], edges, lanes, width, diagnostics, team, direct
+        )
 
 
 class HostDmaGroup:
-    def __init__(self, storage, edges, lanes, width, diagnostics, team):
+    def __init__(self, storage, edges, lanes, width, diagnostics, team, direct=False):
         from lmcache_ascend import c_ops
 
         self.storage, self.lanes, self.width = storage, lanes, width
+        self.direct = direct
         self.handles = [e.transfer.host_dma_lanes.data_ptr() for e in edges]
         args = (storage[2], lanes, width, len(edges), diagnostics)
         self.job = (
             c_ops.HostDmaJob(*args) if team is None else c_ops.HostDmaJob(*args, team)
         )
+        if direct:
+            self.job.set_destinations(
+                [e.destinations[0] for e in edges], [e.destinations[1] for e in edges]
+            )
 
     def begin(self, payload):
         ids, counts, slots = payload
@@ -189,9 +203,17 @@ class HostDmaGroup:
             raise ValueError(
                 "host DMA expects dense rank-local miss IDs, counts and device slots"
             )
-        self.job.begin(
-            ids.data_ptr(), ids.element_size(), counts.data_ptr(), self.handles
-        )
+        args = ids.data_ptr(), ids.element_size(), counts.data_ptr(), self.handles
+        if self.direct:
+            self.job.begin_direct(*args, slots.data_ptr(), slots.element_size())
+        else:
+            self.job.begin(*args)
+
+    def complete_layer(self, index, edge):
+        if self.direct:
+            self.job.wait_layer(index)
+        else:
+            self.scatter(index, edge)
 
     def scatter(self, index, edge):
         self.job.scatter(

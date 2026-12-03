@@ -13,6 +13,14 @@ enum aclrtMemcpyKind { ACL_MEMCPY_HOST_TO_DEVICE, ACL_MEMCPY_DEVICE_TO_HOST };
 int aclrtMallocHost(void **, size_t);
 int aclrtFreeHost(void *);
 int aclrtGetCurrentContext(void **);
+int aclrtGetDevice(int32_t *);
+enum aclrtMemLocationType { ACL_MEM_LOCATION_TYPE_HOST, ACL_MEM_LOCATION_TYPE_DEVICE };
+struct aclrtMemLocation { uint32_t id; aclrtMemLocationType type; };
+struct aclrtMemcpyBatchAttr { aclrtMemLocation dstLoc, srcLoc; uint8_t rsv[16]; };
+constexpr int ACL_ERROR_API_NOT_SUPPORT = 200001, ACL_ERROR_FEATURE_UNSUPPORTED = 200006;
+constexpr int ACL_ERROR_RT_FEATURE_NOT_SUPPORT = 207000;
+int aclrtMemcpyBatchAsync(void **, size_t *, void **, size_t *, size_t, aclrtMemcpyBatchAttr *,
+                          size_t *, size_t, size_t *, void *);
 int aclrtSetCurrentContext(void *);
 int aclrtCreateStream(void **);
 int aclrtDestroyStream(void *);

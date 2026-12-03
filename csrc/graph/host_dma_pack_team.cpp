@@ -23,6 +23,11 @@ PackTeam::~PackTeam() { stop(); }
 
 void PackTeam::copy_slice(const Work &w, int index) {
   const size_t begin = w.boundary(index);
+  if (w.valid) {
+    written_[index] = pack_planes_range(w.data, w.data + w.rows.size() * w.k_bytes, w.valid, w.rows,
+                                        begin, w.boundary(index + 1), w.tables, w.k_bytes, w.pe_bytes, w.slot_count);
+    return;
+  }
   written_[index] = pack_range(w.indices + begin, w.data + begin * (w.k_bytes + w.pe_bytes),
                                w.rows, begin, w.boundary(index + 1), w.tables, w.k_bytes, w.pe_bytes);
 }
@@ -42,18 +47,24 @@ void PackTeam::serve(int index) {
   }
 }
 Packet PackTeam::pack(uint8_t *out, const std::vector<Row> &rows,
-                      const uintptr_t *tables, int k_bytes, int pe_bytes) {
+                      const uintptr_t *tables, int k_bytes, int pe_bytes, uint8_t *valid, int64_t slot_count) {
   constexpr size_t min_bytes_per_thread = 256 * 1024;
   const int row_bytes = k_bytes + pe_bytes;
   const size_t participants = size_adaptive_ ? rows.size() * row_bytes / min_bytes_per_thread : rows.size();
   const int threads = static_cast<int>(std::min(written_.size(), participants));
-  if (threads < 2) return lmc::host_dma::pack(out, rows, tables, k_bytes, pe_bytes);
+  if (threads < 2) {
+    if (!valid) return lmc::host_dma::pack(out, rows, tables, k_bytes, pe_bytes);
+    const int n = pack_planes_range(out, out + rows.size() * k_bytes, valid, rows, 0, rows.size(),
+                                    tables, k_bytes, pe_bytes, slot_count);
+    return {size_t(n) * row_bytes, n, 1};
+  }
 
   // Separate arenas may use the same team. Keep a single dispatch in flight
   // while allowing in-flight H2Ds to proceed independently.
   std::lock_guard<std::mutex> dispatch(dispatch_);
-  const size_t offset = header_bytes(rows.size());
-  Work work{out + offset, reinterpret_cast<int32_t *>(out) + 2, rows, tables, k_bytes, pe_bytes, threads};
+  const size_t offset = valid ? 0 : header_bytes(rows.size());
+  Work work{out + offset, reinterpret_cast<int32_t *>(out) + 2, rows, tables, k_bytes, pe_bytes, threads,
+            valid, slot_count};
   {
     std::lock_guard<std::mutex> lock(mutex_);
     current_ = &work;
@@ -74,12 +85,13 @@ Packet PackTeam::pack(uint8_t *out, const std::vector<Row> &rows,
   size_t total = 0;
   for (int i = 0; i < threads; ++i) {
     const size_t begin = work.boundary(i), n = written_[i];
-    if (n && begin != total) {
+    if (!valid && n && begin != total) {
       std::memmove(work.indices + total, work.indices + begin, n * sizeof(int32_t));
       std::memmove(work.data + total * row_bytes, work.data + begin * row_bytes, n * row_bytes);
     }
     total += n;
   }
+  if (valid) return {total * row_bytes, static_cast<int>(total), threads};
   return finish_packet(out, offset, static_cast<int>(total), row_bytes, threads);
 }
 } // namespace lmc::host_dma
