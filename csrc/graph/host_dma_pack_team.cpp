@@ -1,0 +1,84 @@
+// SPDX-License-Identifier: Apache-2.0
+#include "host_dma_pack_team.h"
+#include <stdexcept>
+
+namespace lmc::host_dma {
+PackTeam::PackTeam(int threads) {
+  if (threads < 1) throw std::invalid_argument("host DMA pack thread count must be positive");
+  written_.resize(threads);
+  helpers_.reserve(threads - 1);
+  try {
+    for (int i = 1; i < threads; ++i) helpers_.emplace_back(&PackTeam::serve, this, i);
+  } catch (...) {
+    stop();
+    throw;
+  }
+}
+void PackTeam::stop() {
+  { std::lock_guard<std::mutex> lock(mutex_); stopping_ = true; }
+  start_.notify_all();
+  for (auto &thread : helpers_) thread.join();
+}
+PackTeam::~PackTeam() { stop(); }
+
+void PackTeam::copy_slice(const Work &w, int index) {
+  const size_t begin = w.boundary(index);
+  written_[index] = pack_range(w.indices + begin, w.data + begin * (w.k_bytes + w.pe_bytes),
+                               w.rows, begin, w.boundary(index + 1), w.tables, w.k_bytes, w.pe_bytes);
+}
+void PackTeam::serve(int index) {
+  uint64_t seen = 0;
+  std::unique_lock<std::mutex> lock(mutex_);
+  for (;;) {
+    start_.wait(lock, [&] { return stopping_ || generation_ != seen; });
+    if (stopping_) return;
+    seen = generation_;
+    if (index >= active_) continue;
+    const Work *work = current_;
+    lock.unlock();
+    copy_slice(*work, index);
+    lock.lock();
+    if (--remaining_ == 0) done_.notify_one();
+  }
+}
+Packet PackTeam::pack(uint8_t *out, const std::vector<Row> &rows,
+                      const uintptr_t *tables, int k_bytes, int pe_bytes) {
+  constexpr size_t min_bytes_per_thread = 256 * 1024;
+  const int row_bytes = k_bytes + pe_bytes;
+  const int threads = static_cast<int>(std::min(written_.size(), rows.size() * row_bytes / min_bytes_per_thread));
+  if (threads < 2) return lmc::host_dma::pack(out, rows, tables, k_bytes, pe_bytes);
+
+  // Separate arenas may use the same team. Keep a single dispatch in flight
+  // while allowing in-flight H2Ds to proceed independently.
+  std::lock_guard<std::mutex> dispatch(dispatch_);
+  const size_t offset = header_bytes(rows.size());
+  Work work{out + offset, reinterpret_cast<int32_t *>(out) + 2, rows, tables, k_bytes, pe_bytes, threads};
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    current_ = &work;
+    active_ = threads;
+    remaining_ = threads - 1;
+    ++generation_;
+  }
+  start_.notify_all();
+  copy_slice(work, 0);
+  {
+    std::unique_lock<std::mutex> lock(mutex_);
+    done_.wait(lock, [&] { return remaining_ == 0; });
+    active_ = 0;
+    current_ = nullptr;
+  }
+  // Valid misses are already in their final contiguous positions. A missing
+  // layer page can leave holes between ranges. Close only those holes before DMA.
+  size_t total = 0;
+  for (int i = 0; i < threads; ++i) {
+    const size_t begin = work.boundary(i), n = written_[i];
+    if (n && begin != total) {
+      std::memmove(work.indices + total, work.indices + begin, n * sizeof(int32_t));
+      std::memmove(work.data + total * row_bytes, work.data + begin * row_bytes, n * row_bytes);
+    }
+    total += n;
+  }
+  return finish_packet(out, offset, static_cast<int>(total), row_bytes, threads);
+}
+} // namespace lmc::host_dma

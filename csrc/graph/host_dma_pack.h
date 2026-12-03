@@ -26,14 +26,12 @@ void select_rows(std::vector<Row> &out, const Index *selected,
     }
   }
 }
-struct Packet { size_t bytes; int rows; };
-inline Packet pack(uint8_t *out, const std::vector<Row> &rows,
-                   const uintptr_t *lanes, int k_bytes, int pe_bytes) {
-  auto *header = reinterpret_cast<int32_t *>(out);
-  size_t offset = header_bytes(rows.size());
-  auto *dst = out + offset;
+struct Packet { size_t bytes; int rows, threads; };
+inline int pack_range(int32_t *indices, uint8_t *dst, const std::vector<Row> &rows,
+                      size_t begin, size_t end, const uintptr_t *lanes, int k_bytes, int pe_bytes) {
   int n = 0;
-  for (const auto &row : rows) {
+  for (size_t i = begin; i < end; ++i) {
+    const auto &row = rows[i];
     // Source-owned int64 table: logical limit, chunk size, K/PE address pairs.
     const auto *table = reinterpret_cast<const int64_t *>(lanes[row.lane]);
     if (!table || row.token >= table[0]) continue;
@@ -43,14 +41,25 @@ inline Packet pack(uint8_t *out, const std::vector<Row> &rows,
     auto k = reinterpret_cast<const uint8_t *>(table[2 + 2 * chunk]);
     auto pe = reinterpret_cast<const uint8_t *>(table[3 + 2 * chunk]);
     if (!k || !pe) continue;
-    header[2 + n++] = row.flat;
+    indices[n++] = row.flat;
     std::memcpy(dst, k + size_t(in_chunk) * k_bytes, k_bytes);
     std::memcpy(dst + k_bytes, pe + size_t(in_chunk) * pe_bytes, pe_bytes);
     dst += k_bytes + pe_bytes;
   }
+  return n;
+}
+inline Packet finish_packet(uint8_t *out, size_t offset, int n, int row_bytes, int threads) {
+  auto *header = reinterpret_cast<int32_t *>(out);
   if (!n) offset = header_bytes(0);
   header[0] = n;
   header[1] = static_cast<int32_t>(offset);
-  return {offset + size_t(n) * (k_bytes + pe_bytes), n};
+  return {offset + size_t(n) * row_bytes, n, threads};
+}
+inline Packet pack(uint8_t *out, const std::vector<Row> &rows,
+                   const uintptr_t *lanes, int k_bytes, int pe_bytes) {
+  const auto offset = header_bytes(rows.size());
+  const int n = pack_range(reinterpret_cast<int32_t *>(out) + 2, out + offset,
+                           rows, 0, rows.size(), lanes, k_bytes, pe_bytes);
+  return finish_packet(out, offset, n, k_bytes + pe_bytes, 1);
 }
 } // namespace lmc::host_dma

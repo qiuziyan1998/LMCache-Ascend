@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
-// Compile with csrc/graph/host_dma.cpp, -DLMC_HAS_SFA_HOST_DMA=1 and
+// Compile with csrc/graph/{host_dma,host_dma_pack_team}.cpp, -DLMC_HAS_SFA_HOST_DMA=1 and
 // -Itests/native/host_dma_mock. Two independent CPU FIFOs model ACL ordering.
 #ifdef NDEBUG
 #undef NDEBUG
 #endif
 #include "../../csrc/graph/host_dma.h"
-#include "../../csrc/graph/host_dma_pack.h"
+#include "../../csrc/graph/host_dma_pack_team.h"
 #include <acl/acl_rt.h>
 #include <array>
 #include <cassert>
@@ -100,16 +100,17 @@ int aclrtEventElapsedTime(float *ms, void *start, void *end) {
   return 0;
 }
 
-template <class Index> void replays() {
+template <class Index, int W = 5, int steps = 100> void replays() {
   using namespace lmc::host_dma;
-  constexpr int L = 3, R = 2, W = 5, K = 1024, P = 128, chunk = 4;
+  constexpr int L = 3, R = 2, K = 1024, P = 128, chunk = 4;
   const auto stride = header_bytes(R * W) + R * W * (K + P);
   std::vector<uint8_t> stage(L * stride);
   uint64_t ready = 0;
   Stream side;
   auto st = reinterpret_cast<uintptr_t>(&side);
   auto arena = std::make_shared<Arena>(R, W, L, K, P, (uintptr_t)stage.data(), (uintptr_t)&ready);
-  Job job(arena, R, W, L, true);
+  auto team = std::make_shared<PackTeam>(4);
+  Job job(arena, R, W, L, true, team);
   std::array<std::array<std::array<uint8_t, 8*(K+P)>, R>, L> pages{};
   int64_t desc[L][R][6]{};
   uintptr_t handles[L][R]{};
@@ -152,20 +153,23 @@ template <class Index> void replays() {
     });
   }
   side.capture=false;
-  for (int step=0; step<100; ++step) {
+  for (int step=0; step<steps; ++step) {
     side.add([&,step] {
       for (int i=0;i<R*W;++i) ids[i]=Index((step+3*i)%11-2);
       if constexpr(sizeof(Index)==8) ids[0]=Index(INT64_C(1)<<40);
-      counts[0]=step%6; counts[1]=(step%4==0)?-1:W+3;
+      counts[0]=W > 5 && step%3 ? W : step%6; counts[1]=(step%4==0)?-1:W+3;
       for(int l=0;l<L;++l) for(int r=0;r<R;++r) handles[l][r]=step%7==0?0:(uintptr_t)desc[l][r];
     });
     for(const auto &f:side.graph) side.add(f);
   }
   side.drain();
-  assert(job.last_sample().size()==14);
+  const auto sample = job.last_sample();
+  assert(sample.size() == 17);
+  for (int i = 14; i < 17; ++i) assert(sample[i] == (W > 5 ? 4 : 1));
   for (auto us : job.h2d_time_us()) assert(us >= 0);
 }
 int main() {
   replays<int32_t>(); replays<int64_t>();
-  std::puts("PASS 200 asynchronous replays, 600 layer payloads, bit-exact K/PE");
+  replays<int32_t, 1536, 12>(); replays<int64_t, 1536, 12>();
+  std::puts("PASS 224 asynchronous replays, 672 layer payloads, single- and four-thread bit-exact K/PE");
 }

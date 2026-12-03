@@ -7,6 +7,7 @@
 
 namespace lmc::host_dma {
 class Job;
+class PackTeam;
 class Arena {
 public:
   Arena(int lanes, int width, int layers, int k_bytes, int pe_bytes,
@@ -22,7 +23,8 @@ private:
 };
 class Job {
 public:
-  Job(std::shared_ptr<Arena>, int lanes, int width, int layers, bool diagnostics);
+  Job(std::shared_ptr<Arena>, int lanes, int width, int layers, bool diagnostics,
+      std::shared_ptr<PackTeam> pack_team = nullptr);
   ~Job();
   // All addresses are stable for the lifetime of the captured graph.
   void begin(uintptr_t stream, uintptr_t ids, int index_bytes, uintptr_t counts,
@@ -35,6 +37,7 @@ private:
   static void notify(void *cookie);
   void run();
   std::shared_ptr<Arena> arena;
+  std::shared_ptr<PackTeam> pack_team;
   int lanes, width, layers, index_bytes = 0;
   bool diagnostics;
   int64_t notified_ns = 0;

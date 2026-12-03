@@ -1,0 +1,40 @@
+// SPDX-License-Identifier: Apache-2.0
+#pragma once
+#include "host_dma_pack.h"
+#include <condition_variable>
+#include <mutex>
+#include <thread>
+
+namespace lmc::host_dma {
+// Shared by every graph/arena on the rank. The DMA submission thread also
+// packs one range. Helpers never call ACL and sleep between payloads.
+class PackTeam {
+public:
+  explicit PackTeam(int threads);
+  ~PackTeam();
+  PackTeam(const PackTeam &) = delete;
+  PackTeam &operator=(const PackTeam &) = delete;
+  Packet pack(uint8_t *out, const std::vector<Row> &rows,
+              const uintptr_t *tables, int k_bytes, int pe_bytes);
+private:
+  struct Work {
+    uint8_t *data;
+    int32_t *indices;
+    const std::vector<Row> &rows;
+    const uintptr_t *tables;
+    int k_bytes, pe_bytes, threads;
+    size_t boundary(int slice) const { return rows.size() * slice / threads; }
+  };
+  void stop();
+  void serve(int index);
+  void copy_slice(const Work &work, int index);
+  std::vector<int> written_;
+  std::vector<std::thread> helpers_;
+  std::mutex dispatch_, mutex_;
+  std::condition_variable start_, done_;
+  uint64_t generation_ = 0;
+  const Work *current_ = nullptr;
+  int active_ = 0, remaining_ = 0;
+  bool stopping_ = false;
+};
+} // namespace lmc::host_dma

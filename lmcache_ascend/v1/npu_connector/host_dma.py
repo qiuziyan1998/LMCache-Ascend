@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """CPU address metadata and reusable staging for grouped sparse decode DMA."""
 
+import os
+
 import torch
 
 
@@ -72,21 +74,37 @@ def source_descriptor(source, layer_id, chunk_size, k_bytes, pe_bytes):
 class HostDmaPool:
     """All groups on the worker's one graph copy stream reuse the same staging."""
 
-    def __init__(self):
+    def __init__(self, pack_threads=4):
+        if pack_threads < 1:
+            raise ValueError("host DMA pack thread count must be positive")
+        available = (
+            len(os.sched_getaffinity(0))
+            if hasattr(os, "sched_getaffinity")
+            else os.cpu_count()
+        )
+        self.pack_threads = min(pack_threads, available or 1)
+        self.pack_team = None
         self.arenas = {}
         self.stream = None
 
     def clear(self):
         self.arenas.clear()
         self.stream = None
+        self.pack_team = None
 
-    def group(self, edges, width, *, diagnostics=False):
+    def group(self, edges, width, *, diagnostics=False, single_thread_pack=False):
         from lmcache_ascend import c_ops
 
         if not hasattr(c_ops, "HostDmaArena"):
             raise RuntimeError(
                 "rebuild LMCache-Ascend with CANN host functions and stream values"
             )
+        if self.pack_threads > 1 and not single_thread_pack and self.pack_team is None:
+            if not hasattr(c_ops, "HostDmaPackTeam"):
+                raise RuntimeError(
+                    "rebuild LMCache-Ascend to enable parallel host DMA packing"
+                )
+            self.pack_team = c_ops.HostDmaPackTeam(self.pack_threads)
         k, pe = edges[0].destinations
         if self.stream is not None and self.stream != edges[0].stream:
             raise ValueError("host DMA staging must be ordered on one graph-side FIFO")
@@ -140,16 +158,20 @@ class HostDmaPool:
                 capacity, width, layer_capacity, *sizes, stage, words
             )
             self.arenas[key] = (stage, words, arena)
-        return HostDmaGroup(self.arenas[key], edges, lanes, width, diagnostics)
+        team = None if single_thread_pack else self.pack_team
+        return HostDmaGroup(self.arenas[key], edges, lanes, width, diagnostics, team)
 
 
 class HostDmaGroup:
-    def __init__(self, storage, edges, lanes, width, diagnostics):
+    def __init__(self, storage, edges, lanes, width, diagnostics, team):
         from lmcache_ascend import c_ops
 
         self.storage, self.lanes, self.width = storage, lanes, width
         self.handles = [e.transfer.host_dma_lanes.data_ptr() for e in edges]
-        self.job = c_ops.HostDmaJob(storage[2], lanes, width, len(edges), diagnostics)
+        args = (storage[2], lanes, width, len(edges), diagnostics)
+        self.job = (
+            c_ops.HostDmaJob(*args) if team is None else c_ops.HostDmaJob(*args, team)
+        )
 
     def begin(self, payload):
         ids, counts, slots = payload

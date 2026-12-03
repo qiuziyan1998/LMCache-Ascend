@@ -49,9 +49,8 @@ def make_source(ptrs, counts, total=None):
     )
 
 
-def test_host_dma_descriptor_keeps_real_cpu_pointer_and_physical_tail(
-    transfer_module, monkeypatch
-):
+@pytest.fixture
+def host_dma_module(monkeypatch):
     path = (
         Path(__file__).resolve().parents[2]
         / "lmcache_ascend/v1/npu_connector/host_dma.py"
@@ -61,6 +60,45 @@ def test_host_dma_descriptor_keeps_real_cpu_pointer_and_physical_tail(
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     monkeypatch.setitem(sys.modules, name, module)
+    return module
+
+
+def test_host_dma_pool_shares_helpers_and_obeys_rank_affinity(
+    host_dma_module, monkeypatch
+):
+    native = Mock()
+    package = ModuleType("lmcache_ascend")
+    package.c_ops = native
+    monkeypatch.setitem(sys.modules, "lmcache_ascend", package)
+    monkeypatch.setattr(
+        host_dma_module.os, "sched_getaffinity", lambda _: {2, 3}, raising=False
+    )
+    pool = host_dma_module.HostDmaPool(4)
+    assert pool.pack_threads == 2
+    edge = SimpleNamespace(
+        stream=object(),
+        transfer=Mock(request_capacity=2, host_dma_lanes=torch.empty(2)),
+        destinations=tuple(torch.empty(1, 2, 1, d) for d in (512, 64)),
+    )
+    single = pool.group((edge,), 8, single_thread_pack=True)
+    native.HostDmaPackTeam.assert_not_called()
+    shared = pool.group((edge,), 8)
+    pool.group((edge,), 16)
+    assert shared.storage is single.storage and native.HostDmaArena.call_count == 2
+    native.HostDmaPackTeam.assert_called_once_with(2)
+    assert len(native.HostDmaJob.call_args_list[0].args) == 5
+    assert all(
+        call.args[-1] is native.HostDmaPackTeam.return_value
+        for call in native.HostDmaJob.call_args_list[1:]
+    )
+    with pytest.raises(ValueError, match="positive"):
+        host_dma_module.HostDmaPool(0)
+
+
+def test_host_dma_descriptor_keeps_real_cpu_pointer_and_physical_tail(
+    transfer_module, host_dma_module
+):
+    module = host_dma_module
     t = transfer_module[0].SparseGraphTransfer(
         tuple(torch.zeros(2, 16, 1, dim, dtype=torch.bfloat16) for dim in (512, 64)),
         torch.zeros(2, 8, dtype=torch.int64),

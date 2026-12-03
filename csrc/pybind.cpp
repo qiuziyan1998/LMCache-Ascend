@@ -7,6 +7,9 @@
 #include "mem_kernels.h"
 #include "indexer_c8.h"
 #include "graph/host_dma.h"
+#if LMC_HAS_SFA_HOST_DMA
+#include "graph/host_dma_pack_team.h"
+#endif
 #include "graph/sparse_graph_kernel.h"
 #include "pos_kernels.h"
 #include <cstdint>
@@ -246,6 +249,9 @@ PYBIND11_MODULE(c_ops, m) {
 #if LMC_HAS_SFA_HOST_DMA
   using lmc::host_dma::Arena;
   using lmc::host_dma::Job;
+  using lmc::host_dma::PackTeam;
+  py::class_<PackTeam, std::shared_ptr<PackTeam>>(m, "HostDmaPackTeam")
+      .def(py::init<int>());
   py::class_<Arena, std::shared_ptr<Arena>>(m, "HostDmaArena")
       .def(py::init([](int n, int w, int l, int k, int pe, torch::Tensor stage, torch::Tensor words) {
         const int64_t rows = int64_t(n) * w;
@@ -263,7 +269,9 @@ PYBIND11_MODULE(c_ops, m) {
       }), py::keep_alive<1, 7>(), py::keep_alive<1, 8>())
       .def("stream_id", &Arena::stream_id);
   py::class_<Job>(m, "HostDmaJob")
-      .def(py::init<std::shared_ptr<Arena>, int, int, int, bool>(), py::keep_alive<1, 2>())
+      .def(py::init<std::shared_ptr<Arena>, int, int, int, bool, std::shared_ptr<PackTeam>>(),
+           py::arg("arena"), py::arg("lanes"), py::arg("width"), py::arg("layers"),
+           py::arg("diagnostics"), py::arg("pack_team") = nullptr, py::keep_alive<1, 2>())
       .def("begin", [](Job &j, uintptr_t ids, int bytes, uintptr_t counts, const std::vector<uintptr_t> &tables) {
         j.begin(reinterpret_cast<uintptr_t>(c10_npu::getCurrentNPUStream().stream()), ids, bytes, counts, tables);
       })

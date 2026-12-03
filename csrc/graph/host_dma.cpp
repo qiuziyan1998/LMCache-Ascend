@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "host_dma.h"
 #if LMC_HAS_SFA_HOST_DMA
-#include "host_dma_pack.h"
+#include "host_dma_pack_team.h"
 #include <acl/acl_rt.h>
 #include <chrono>
 #include <condition_variable>
@@ -135,9 +135,9 @@ int Arena::stream_id() const {
   check(aclrtStreamGetId(impl->dma, &id), "get DMA stream ID");
   return id;
 }
-Job::Job(std::shared_ptr<Arena> a, int n, int w, int l, bool stats)
-    : arena(std::move(a)), lanes(n), width(w), layers(l), diagnostics(stats),
-      sample(stats && l > 0 && l <= 64 ? 2 + 4 * l : 0) {
+Job::Job(std::shared_ptr<Arena> a, int n, int w, int l, bool stats, std::shared_ptr<PackTeam> team)
+    : arena(std::move(a)), pack_team(std::move(team)), lanes(n), width(w), layers(l), diagnostics(stats),
+      sample(stats && l > 0 && l <= 64 ? 2 + 5 * l : 0) {
   auto &s = *arena->impl;
   if (n < 1 || n > s.max_lanes || w < 1 || w > s.max_width || l < 1 || l > s.max_layers)
     throw std::invalid_argument("host DMA job exceeds arena capacity");
@@ -193,7 +193,9 @@ void Job::run() {
   }
   for (int i = 0; i < layers; ++i) {
     auto data = static_cast<uint8_t *>(s.packets[i].ptr);
-    const auto packet = pack(data, s.rows, static_cast<const uintptr_t *>(s.table(i)), s.k_bytes, s.pe_bytes);
+    const auto *tables = static_cast<const uintptr_t *>(s.table(i));
+    const auto packet = pack_team ? pack_team->pack(data, s.rows, tables, s.k_bytes, s.pe_bytes)
+                                  : pack(data, s.rows, tables, s.k_bytes, s.pe_bytes);
     const int64_t packed = diagnostics ? now_ns() : 0;
     auto *dest = static_cast<uint8_t *>(s.stage) + i * s.stage_size;
     if (timing) check(aclrtRecordEvent(timing->begin[i].event, s.dma), "time H2D begin");
@@ -210,6 +212,7 @@ void Job::run() {
       sample[p + 1] = (now_ns() - submit) / 1000.;
       sample[p + 2] = packet.rows;
       sample[p + 3] = packet.rows ? static_cast<double>(packet.bytes) : 0.;
+      sample[2 + 4 * layers + i] = packet.threads;
     }
     if (timing) check(aclrtRecordEvent(timing->end[i].event, s.dma), "time H2D end");
     check(aclrtValueWrite(s.ready_word, i + 1, 0, s.dma), "publish layer");
