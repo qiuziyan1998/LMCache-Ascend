@@ -33,7 +33,9 @@ def test_moe_gate_replays_registered_history(index, slot):
     )
 
 
-@pytest.mark.parametrize("index,slot", [(torch.int32, torch.int64), (torch.int64, torch.int32)])
+@pytest.mark.parametrize(
+    "index,slot", [(torch.int32, torch.int64), (torch.int64, torch.int32)]
+)
 def test_host_dma_replays_changing_registered_sources(index, slot):
     test_one_capture_replays_live_topk_and_growing_cpu_history(
         4, (torch.bfloat16, index, slot, True), True, True, host_dma=True
@@ -93,7 +95,8 @@ def test_prepared_pairs_multilayer_strided_bind(tail):
     ],
 )
 def test_one_capture_replays_live_topk_and_growing_cpu_history(
-    request_capacity, payload, incremental, prepared_pairs, pieces=1, moe_gate=False, host_dma=False
+    request_capacity, payload, incremental, prepared_pairs,
+    pieces=1, moe_gate=False, host_dma=False
 ):
     from lmcache.v1.gpu_connector.sparse import (
         PreparedSparseSource,
@@ -207,7 +210,9 @@ def test_one_capture_replays_live_topk_and_growing_cpu_history(
             side = torch.npu.Stream(device=device)
             fork, done = torch.npu.Event(), torch.npu.Event()
             dense = torch.empty(request_capacity, dtype=torch.int32, device=device)
-            edge = SimpleNamespace(transfer=transfer, destinations=caches, max_aiv_cores=20, stream=side)
+            edge = SimpleNamespace(
+                transfer=transfer, destinations=caches, max_aiv_cores=20, stream=side
+            )
             dma = HostDmaPool().group((edge,), 4)
 
         def load(selected):
