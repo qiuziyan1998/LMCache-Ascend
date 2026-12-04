@@ -301,6 +301,10 @@ PYBIND11_MODULE(c_ops, m) {
         j.begin(reinterpret_cast<uintptr_t>(c10_npu::getCurrentNPUStream().stream()), ids, bytes, counts, tables,
                 slots, slot_bytes);
       })
+      .def("begin_ring", [](Job &j, uintptr_t ids, uintptr_t header, const std::vector<uintptr_t> &tables) {
+        j.begin(reinterpret_cast<uintptr_t>(c10_npu::getCurrentNPUStream().stream()),
+                ids, sizeof(int32_t), header, tables, 0, 0, true);
+      })
       .def("wait_layer", [](Job &j, int layer) {
         j.wait(reinterpret_cast<uintptr_t>(c10_npu::getCurrentNPUStream().stream()), layer);
       })

@@ -216,6 +216,74 @@ template <class Index, int W = 5, int steps = 100, bool direct = false, class Sl
   for (int i=2+4*L; i<2+5*L; ++i) assert(sample[i] == (W > 5 ? 4 : 1));
   for (auto us : job.h2d_time_us()) assert(us >= 0);
 }
+void ring_replays() {
+  using namespace lmc::host_dma;
+  constexpr int lanes = 2, width = 8, block = 4, layers = 3, cap = 36;
+  constexpr int k_bytes = 64, pe_bytes = 64, history = 64;
+  Stream side;
+  uint64_t ready = 0;
+  auto arena = std::make_shared<Arena>(lanes, width, layers, k_bytes, pe_bytes, 0, (uintptr_t)&ready);
+  Job job(arena, lanes, width, layers, true, std::make_shared<PackTeam>(2));
+  alignas(64) uint8_t k[layers][cap][k_bytes]{}, pe[layers][cap][pe_bytes]{};
+  uint8_t pages[layers][lanes][history*(k_bytes+pe_bytes)]{};
+  int64_t descriptions[layers][lanes][4]{};
+  uintptr_t handles[layers][lanes]{};
+  std::vector<uintptr_t> tables, dst_k, dst_pe;
+  int expected[layers][cap]{}, ids[lanes][width]{}, headers[lanes][16]{};
+  int cursor[lanes]{};
+  for (int l=0; l<layers; ++l) {
+    dst_k.push_back((uintptr_t)k[l]);
+    dst_pe.push_back((uintptr_t)pe[l]);
+    tables.push_back((uintptr_t)handles[l]);
+    for (int r=0; r<lanes; ++r) {
+      auto *src = pages[l][r];
+      auto *d = descriptions[l][r];
+      d[0] = history; d[1] = history;
+      d[2] = (intptr_t)src; d[3] = (intptr_t)(src+history*k_bytes);
+      handles[l][r] = (uintptr_t)d;
+      for (int t=0; t<history; ++t) {
+        const int value = 1 + l*36 + r*12 + t;
+        std::memset(src+t*k_bytes, value, k_bytes);
+        std::memset(src+history*k_bytes+t*pe_bytes, value+80, pe_bytes);
+      }
+    }
+  }
+  job.set_destinations(dst_k, dst_pe, std::vector<int64_t>(layers, cap), k_bytes, pe_bytes);
+  side.capture = true;
+  job.begin((uintptr_t)&side, (uintptr_t)ids, 4, (uintptr_t)headers, tables, 0, 0, true);
+  for (int l=0; l<layers; ++l) {
+    job.wait((uintptr_t)&side, l);
+    side.add([&,l] {
+      for (int slot=0; slot<cap; ++slot) {
+        const int v = expected[l][slot];
+        assert(std::all_of(k[l][slot], k[l][slot]+k_bytes, [=](int x){return x==v;}));
+        assert(std::all_of(pe[l][slot], pe[l][slot]+pe_bytes, [=](int x){return x==(v ? v+80 : 0);}));
+      }
+    });
+  }
+  side.capture = false;
+  for (int step=0; step<120; ++step) {
+    size_t ranges = 0;
+    for (int r=0; r<lanes; ++r) {
+      const int base = 1 + r*4;
+      const int n = step%7 ? (step*5+r*3)%(width+1) : 0;
+      headers[r][0] = n; headers[r][1] = cursor[r];
+      headers[r][2] = base; headers[r][3] = block;
+      ranges += n ? 2*(1+(cursor[r]+n > 2*width)) : 0;
+      for (int i=0; i<n; ++i) {
+        ids[r][i] = (step*11+i*23+r)%history;
+        const int slot = base*block + (cursor[r]+i)%(2*width);
+        for (int l=0; l<layers; ++l) expected[l][slot] = 1+l*36+r*12+ids[r][i];
+      }
+      cursor[r] = (cursor[r]+n)%(2*width);
+    }
+    for (const auto &task : side.graph) side.add(task);
+    side.drain();
+    assert(job.dma_ranges() == std::vector<size_t>(layers,ranges));
+    assert(job.h2d_api_calls() == std::vector<size_t>(layers,ranges ? 1 : 0));
+  }
+}
+
 int main() {
   replays<int32_t>(); replays<int64_t>();
   replays<int32_t, 1536, 12>(); replays<int64_t, 1536, 12>();
@@ -224,5 +292,7 @@ int main() {
   replays<int64_t, 5, 32, true, int32_t>();
   reject_batch = false;
   replays<int32_t, 1536, 12, true>();
+  ring_replays();
+  std::puts("PASS ring DMA: three layers, two request-private rings, wrap and zero transfers, exact K/PE bytes");
   std::puts("PASS staged and direct four-layer asynchronous replays, bit-exact K/PE and untouched scratch holes");
 }

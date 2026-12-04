@@ -29,7 +29,8 @@ public:
   ~Job();
   // All addresses are stable for the lifetime of the captured graph.
   void begin(uintptr_t stream, uintptr_t ids, int index_bytes, uintptr_t counts,
-             const std::vector<uintptr_t> &lane_tables, uintptr_t slots = 0, int slot_bytes = 0);
+             const std::vector<uintptr_t> &lane_tables, uintptr_t slots = 0, int slot_bytes = 0,
+             bool circular = false);
   void set_destinations(const std::vector<uintptr_t> &k, const std::vector<uintptr_t> &pe,
                         const std::vector<int64_t> &capacities, int k_bytes, int pe_bytes);
   void wait(uintptr_t stream, int layer);
@@ -44,6 +45,7 @@ private:
   std::shared_ptr<Arena> arena;
   std::shared_ptr<PackTeam> pack_team;
   int lanes, width, layers, index_bytes = 0, slot_bytes = 0;
+  bool ring = false;
   std::vector<uintptr_t> dst_k, dst_pe;
   std::vector<int64_t> slot_counts;
   bool diagnostics;

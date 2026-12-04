@@ -79,6 +79,7 @@ struct Arena::Impl {
   Pinned ids, counts, tables, slots;
   std::vector<Pinned> packets;
   std::vector<Row> rows;
+  std::vector<RingRange> ring_ranges;
   std::vector<uint8_t> valid;
   std::vector<DirectBatch> batches;
   int32_t device = 0;
@@ -106,7 +107,7 @@ struct Arena::Impl {
     stage_size = (header_bytes(n) + n * (k + pe) + 63) & ~size_t{63};
     table_stride = (size_t(lanes) * sizeof(uintptr_t) + 63) & ~size_t{63};
     ids.allocate(n * sizeof(int64_t));
-    counts.allocate(size_t(lanes) * sizeof(int32_t));
+    counts.allocate(size_t(lanes) * (stage ? 1 : ring_header_stride) * sizeof(int32_t));
     tables.allocate(table_stride * layers);
     if (!stage) {
       stage_size = n * (k + pe);
@@ -215,14 +216,17 @@ void Job::notify(void *cookie) {
   s.wake.notify_all();
 }
 void Job::begin(uintptr_t stream, uintptr_t selected, int bytes, uintptr_t counts,
-                const std::vector<uintptr_t> &tables, uintptr_t slots, int slot_width) {
+                const std::vector<uintptr_t> &tables, uintptr_t slots, int slot_width, bool circular) {
   auto &s = *arena->impl;
   if ((bytes != 4 && bytes != 8) || !selected || !counts || int(tables.size()) != layers ||
       (index_bytes && index_bytes != bytes) || (s.stage && slots) ||
-      (!s.stage && (!slots || dst_k.empty() || (slot_width != 4 && slot_width != 8))) ||
+      (circular && (s.stage || slots || bytes != 4 || dst_k.empty())) ||
+      (!s.stage && !circular && (!slots || dst_k.empty() || (slot_width != 4 && slot_width != 8))) ||
+      (index_bytes && ring != circular) ||
       (slot_bytes && slot_width != slot_bytes))
     throw std::invalid_argument("invalid host DMA graph payload");
   if (!index_bytes) index_bytes = bytes;
+  ring = circular;
   if (!slot_bytes) slot_bytes = slot_width;
   auto st = reinterpret_cast<aclrtStream>(stream);
   auto download = [&](void *dst, uintptr_t src, size_t n) {
@@ -237,7 +241,7 @@ void Job::begin(uintptr_t stream, uintptr_t selected, int bytes, uintptr_t count
     download(s.slots.ptr, slots, size_t(lanes) * width * slot_width);
     if (diagnostics) check(aclrtValueWrite(s.ready_word, 0, 0, st), "mark end of slot-map D2H");
   }
-  download(s.counts.ptr, counts, size_t(lanes) * 4);
+  download(s.counts.ptr, counts, size_t(lanes) * (ring ? ring_header_stride : 1) * sizeof(int32_t));
   for (int i = 0; i < layers; ++i) download(s.table(i), tables.at(i), size_t(lanes) * sizeof(uintptr_t));
   check(aclrtLaunchHostFunc(st, &Job::notify, this), "capture plan notification");
 }
@@ -247,11 +251,14 @@ void Job::run() {
   if (diagnostics) diagnostic_lock.lock();
   const int64_t start = diagnostics ? now_ns() : 0;
   auto counts = static_cast<const int32_t *>(s.counts.ptr);
-  if (index_bytes == 4)
+  if (ring) {
+    if (!select_ring_rows(s.rows, s.ring_ranges, static_cast<const int32_t *>(s.ids.ptr), counts, lanes, width))
+      throw std::runtime_error("invalid circular KV DMA header or source token");
+  } else if (index_bytes == 4)
     select_rows(s.rows, static_cast<const int32_t *>(s.ids.ptr), counts, lanes, width);
   else
     select_rows(s.rows, static_cast<const int64_t *>(s.ids.ptr), counts, lanes, width);
-  if (!s.stage) {
+  if (!s.stage && !ring) {
     if (slot_bytes == 4) order_by_slot(s.rows, static_cast<const int32_t *>(s.slots.ptr));
     else order_by_slot(s.rows, static_cast<const int64_t *>(s.slots.ptr));
   }
@@ -276,7 +283,11 @@ void Job::run() {
         packet = {size_t(n) * (s.k_bytes + s.pe_bytes), n, 1};
       }
       auto &batch = s.batches[i];
-      if (!batch.prepare(s.rows, s.valid.data(), data, dst_k[i], dst_pe[i], s.k_bytes, s.pe_bytes))
+      if (ring) {
+        if (size_t(packet.rows) != s.rows.size())
+          throw std::runtime_error("circular DMA encountered a missing source or an out-of-range destination");
+        batch.prepare_ring(s.ring_ranges, s.rows.size(), data, dst_k[i], dst_pe[i], s.k_bytes, s.pe_bytes);
+      } else if (!batch.prepare(s.rows, s.valid.data(), data, dst_k[i], dst_pe[i], s.k_bytes, s.pe_bytes))
         throw std::runtime_error("conflicting host DMA rows for one physical scratch slot");
       // A duplicate idempotent destination produces only one wire row.
       packet.rows = static_cast<int>(batch.wire_rows);

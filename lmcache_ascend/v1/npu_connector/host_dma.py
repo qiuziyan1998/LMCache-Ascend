@@ -209,6 +209,22 @@ class HostDmaGroup:
         else:
             self.job.begin(*args)
 
+    def begin_ring(self, payload, header):
+        ids = payload[0]
+        if (
+            not self.direct
+            or ids.shape != (self.lanes, self.width)
+            or header.shape != (self.lanes, 16)
+            or any(
+                t.device != self.storage[0].device
+                or t.dtype != torch.int32
+                or not t.is_contiguous()
+                for t in (ids, header)
+            )
+        ):
+            raise ValueError("Invalid captured circular KV DMA payload")
+        self.job.begin_ring(ids.data_ptr(), header.data_ptr(), self.handles)
+
     def complete_layer(self, index, edge):
         if self.direct:
             self.job.wait_layer(index)

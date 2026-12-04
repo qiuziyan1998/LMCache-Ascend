@@ -73,7 +73,53 @@ void check(int pattern, bool holes, bool all_hit) {
   }
 }
 
+void check_ring() {
+  constexpr int lanes=16, width=4096, block=128, k=64, pe=32, cap=block+2*lanes*width;
+  constexpr int history=8192;
+  std::vector<uint8_t> source(history*(k+pe)), dstk(cap*k,0xa5), dstpe(cap*pe,0x5a);
+  int64_t table[] = {history, history, (intptr_t)source.data(), (intptr_t)(source.data()+history*k)};
+  std::vector<uintptr_t> tables(lanes,(uintptr_t)table);
+  for (int i=0; i<history; ++i) {
+    std::fill_n(source.data()+i*k,k,(i*37)%251);
+    std::fill_n(source.data()+history*k+i*pe,pe,(i*41)%241);
+  }
+  std::vector<uint8_t> expected_k=dstk, expected_pe=dstpe, packed(lanes*width*(k+pe)), valid(lanes*width);
+  std::vector<int32_t> ids(lanes*width), header(lanes*ring_header_stride);
+  std::vector<Row> rows;
+  std::vector<RingRange> ranges;
+  DirectBatch batch;
+  for (int step=0; step<24; ++step) {
+    int expected_ranges=0, transferred=0;
+    for (int r=0; r<lanes; ++r) {
+      int *h=&header[r*ring_header_stride];
+      const int n = step%5 ? (r*97+step*11)%(width+1) : 0;
+      const int cursor = (r%2 ? 2*width-7 : step*57)%(2*width);
+      h[0]=n; h[1]=cursor; h[2]=1+r*2*width/block; h[3]=block;
+      expected_ranges += n ? 1+(cursor+n > 2*width) : 0;
+      transferred += n;
+      for (int i=0; i<n; ++i) {
+        const int token = ids[r*width+i] = (r+step+i*127)%history;
+        const int dst = block+r*2*width+(cursor+i)%(2*width);
+        std::fill_n(expected_k.data()+dst*k,k,(token*37)%251);
+        std::fill_n(expected_pe.data()+dst*pe,pe,(token*41)%241);
+      }
+    }
+    assert(select_ring_rows(rows,ranges,ids.data(),header.data(),lanes,width));
+    assert(ranges.size()==size_t(expected_ranges) && rows.size()==size_t(transferred));
+    assert(pack_planes_range(packed.data(),packed.data()+rows.size()*k,valid.data(),rows,0,
+                             rows.size(),tables.data(),k,pe,cap)==transferred);
+    batch.prepare_ring(ranges,rows.size(),packed.data(),(uintptr_t)dstk.data(),(uintptr_t)dstpe.data(),k,pe);
+    assert(batch.sizes.size()==size_t(2*expected_ranges));
+    for (size_t i=batch.sizes.size(); i-- > 0;) std::memcpy(batch.dst[i],batch.src[i],batch.sizes[i]);
+    assert(dstk==expected_k && dstpe==expected_pe);
+  }
+  header[0]=width+1;
+  assert(!select_ring_rows(rows,ranges,ids.data(),header.data(),lanes,width));
+}
+
 int main() {
+  check_ring();
+  std::puts("PASS ring DMA range and byte parity: 16 lanes, width 4096, scattered source tokens, untouched slots");
   for (int pattern=0; pattern<3; ++pattern)
     for (bool holes : {false,true})
       for (bool all_hit : {false,true}) {

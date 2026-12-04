@@ -103,6 +103,9 @@ class LMCacheAscendConnectorV1Dynamic(LMCacheConnectorV1Dynamic):
         if topk <= 0:
             return None
         scratch = (1 + max(int(getattr(vllm_config, "num_speculative_tokens", 0)), 0)) * topk
+        if os.getenv("VLLM_ASCEND_SFA_PREFETCH_TYPE") == "3":
+            from vllm.v1.core.dsa_shared_pool import dsa_scratch_multiplier
+            scratch *= dsa_scratch_multiplier()
         try:
             threshold = max(int(os.environ.get("LMCACHE_DSA_KV_POLICY_THRESHOLD", "0")), 0)
         except (TypeError, ValueError):
