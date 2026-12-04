@@ -63,9 +63,10 @@ def host_dma_module(monkeypatch):
     return module
 
 
+@pytest.mark.parametrize("prefetch_type", [None, "2", "3"])
 @pytest.mark.parametrize("setting", [None, "4"])
 def test_host_dma_pool_shares_helpers_and_obeys_rank_affinity(
-    host_dma_module, monkeypatch, setting
+    host_dma_module, monkeypatch, setting, prefetch_type
 ):
     native = Mock()
     package = ModuleType("lmcache_ascend")
@@ -78,7 +79,11 @@ def test_host_dma_pool_shares_helpers_and_obeys_rank_affinity(
         monkeypatch.delenv("VLLM_ASCEND_SFA_HOST_PACK_THREADS", raising=False)
     else:
         monkeypatch.setenv("VLLM_ASCEND_SFA_HOST_PACK_THREADS", setting)
-    pool = host_dma_module.HostDmaPool(4)
+    if prefetch_type is None:
+        monkeypatch.delenv("VLLM_ASCEND_SFA_PREFETCH_TYPE", raising=False)
+    else:
+        monkeypatch.setenv("VLLM_ASCEND_SFA_PREFETCH_TYPE", prefetch_type)
+    pool = host_dma_module.HostDmaPool(int(setting or (16 if prefetch_type else 4)))
     assert pool.pack_threads == 2
     edge = SimpleNamespace(
         stream=object(),
@@ -90,7 +95,9 @@ def test_host_dma_pool_shares_helpers_and_obeys_rank_affinity(
     shared = pool.group((edge,), 8)
     pool.group((edge,), 16)
     assert shared.storage is single.storage and native.HostDmaArena.call_count == 2
-    native.HostDmaPackTeam.assert_called_once_with(2, setting is None)
+    native.HostDmaPackTeam.assert_called_once_with(
+        2, setting is None and prefetch_type is None
+    )
     assert len(native.HostDmaJob.call_args_list[0].args) == 5
     assert all(
         call.args[-1] is native.HostDmaPackTeam.return_value

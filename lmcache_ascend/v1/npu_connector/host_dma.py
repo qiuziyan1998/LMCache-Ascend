@@ -83,7 +83,11 @@ class HostDmaPool:
             else os.cpu_count()
         )
         self.pack_threads = min(pack_threads, available or 1)
-        self.size_adaptive = "VLLM_ASCEND_SFA_HOST_PACK_THREADS" not in os.environ
+        # Typed DMA uses the same participation rule as an explicit thread count.
+        self.size_adaptive = (
+            "VLLM_ASCEND_SFA_HOST_PACK_THREADS" not in os.environ
+            and os.getenv("VLLM_ASCEND_SFA_PREFETCH_TYPE") not in ("2", "3")
+        )
         self.pack_team = None
         self.arenas = {}
         self.stream = None
