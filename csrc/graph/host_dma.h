@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <memory>
 #include <mutex>
+#include <utility>
 #include <vector>
 
 namespace lmc::host_dma {
@@ -38,6 +39,7 @@ public:
   std::vector<double> h2d_time_us() const;
   std::vector<size_t> dma_ranges() const;
   std::vector<size_t> h2d_api_calls() const;
+  std::pair<size_t, double> miss_id_d2h() const;
 private:
   friend struct Arena::Impl;
   static void notify(void *cookie);
@@ -46,6 +48,7 @@ private:
   std::shared_ptr<PackTeam> pack_team;
   int lanes, width, layers, index_bytes = 0, slot_bytes = 0;
   bool ring = false;
+  uintptr_t ring_device_ids = 0;
   std::vector<uintptr_t> dst_k, dst_pe;
   std::vector<int64_t> slot_counts;
   bool diagnostics;
@@ -55,5 +58,6 @@ private:
   std::unique_ptr<Timing> timing;
   std::vector<double> sample;
   std::vector<size_t> ranges, submissions;
+  std::pair<size_t, double> id_download{};
 };
 } // namespace lmc::host_dma

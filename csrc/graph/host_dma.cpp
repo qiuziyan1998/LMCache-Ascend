@@ -10,6 +10,7 @@
 #include <cstdlib>
 #include <future>
 #include <mutex>
+#include <numeric>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -39,15 +40,17 @@ struct Timer {
   Timer(const Timer &) = delete;
   Timer &operator=(const Timer &) = delete;
 };
-size_t submit_direct(DirectBatch &batch, aclrtStream stream, int32_t device, bool &batch_supported) {
+size_t submit_ranges(DirectBatch &batch, aclrtStream stream, int32_t device, bool &batch_supported,
+                     aclrtMemcpyKind direction) {
   if (batch.src.empty()) return 0;
   size_t calls = 0;
 #if LMC_HAS_SFA_BATCH_DMA
-  if (batch_supported) {
+  if (batch_supported && batch.sizes.size() > 1) {
     aclrtMemcpyBatchAttr attr{};
-    attr.srcLoc.type = ACL_MEM_LOCATION_TYPE_HOST;
-    attr.dstLoc.type = ACL_MEM_LOCATION_TYPE_DEVICE;
-    attr.dstLoc.id = static_cast<uint32_t>(device);
+    const bool upload = direction == ACL_MEMCPY_HOST_TO_DEVICE;
+    attr.srcLoc.type = upload ? ACL_MEM_LOCATION_TYPE_HOST : ACL_MEM_LOCATION_TYPE_DEVICE;
+    attr.dstLoc.type = upload ? ACL_MEM_LOCATION_TYPE_DEVICE : ACL_MEM_LOCATION_TYPE_HOST;
+    (upload ? attr.dstLoc : attr.srcLoc).id = static_cast<uint32_t>(device);
     size_t first = 0, failed = SIZE_MAX;
     ++calls;
     const auto rc = aclrtMemcpyBatchAsync(batch.dst.data(), batch.sizes.data(), batch.src.data(), batch.sizes.data(),
@@ -55,15 +58,15 @@ size_t submit_direct(DirectBatch &batch, aclrtStream stream, int32_t device, boo
     if (rc == ACL_SUCCESS) return calls;
     // Some HDKs decline batch submission. Reissuing even a partial prefix
     // is safe: these writes are disjoint, idempotent and precede publication
-    // on the same stream. The sources stay pinned until the graph-side join.
-    std::fprintf(stderr, "SFA direct DMA: batch rc=%d descriptor=%zu; using per-range H2D on this arena\n",
+    // on the same stream. Both endpoints stay valid until completion.
+    std::fprintf(stderr, "SFA direct DMA: batch rc=%d descriptor=%zu; using per-range copies on this arena\n",
                  int(rc), failed);
     batch_supported = false;
   }
 #endif
   for (size_t i = 0; i < batch.sizes.size(); ++i)
     check(aclrtMemcpyAsync(batch.dst[i], batch.sizes[i], batch.src[i], batch.sizes[i],
-                           ACL_MEMCPY_HOST_TO_DEVICE, stream), "direct KV H2D");
+                           direction, stream), "range DMA");
   return calls + batch.sizes.size();
 }
 } // namespace
@@ -82,8 +85,10 @@ struct Arena::Impl {
   std::vector<RingRange> ring_ranges;
   std::vector<uint8_t> valid;
   std::vector<DirectBatch> batches;
+  DirectBatch id_prefixes;
   int32_t device = 0;
   bool batch_supported = true;
+  bool id_batch_supported = true;
   aclrtContext context = nullptr;
   aclrtStream dma = nullptr;
   std::thread worker;
@@ -114,6 +119,9 @@ struct Arena::Impl {
       slots.allocate(n * sizeof(int64_t));
       valid.resize(n);
       batches.resize(layers);
+      id_prefixes.src.reserve(lanes);
+      id_prefixes.dst.reserve(lanes);
+      id_prefixes.sizes.reserve(lanes);
       check(aclrtGetDevice(&device), "get DMA destination device");
     }
     for (auto &p : packets) p.allocate(stage_size);
@@ -222,21 +230,24 @@ void Job::begin(uintptr_t stream, uintptr_t selected, int bytes, uintptr_t count
       (index_bytes && index_bytes != bytes) || (s.stage && slots) ||
       (circular && (s.stage || slots || bytes != 4 || dst_k.empty())) ||
       (!s.stage && !circular && (!slots || dst_k.empty() || (slot_width != 4 && slot_width != 8))) ||
-      (index_bytes && ring != circular) ||
+      (index_bytes && (ring != circular || (circular && ring_device_ids != selected))) ||
       (slot_bytes && slot_width != slot_bytes))
     throw std::invalid_argument("invalid host DMA graph payload");
-  if (!index_bytes) index_bytes = bytes;
-  ring = circular;
+  if (!index_bytes) {
+    index_bytes = bytes;
+    ring = circular;
+    ring_device_ids = circular ? selected : 0;
+  }
   if (!slot_bytes) slot_bytes = slot_width;
   auto st = reinterpret_cast<aclrtStream>(stream);
   auto download = [&](void *dst, uintptr_t src, size_t n) {
     check(aclrtMemcpyAsync(dst, n, reinterpret_cast<void *>(src), n, ACL_MEMCPY_DEVICE_TO_HOST, st), "metadata D2H");
   };
   check(aclrtValueWrite(s.ready_word, 0, 0, st), "reset ready");
-  download(s.ids.ptr, selected, size_t(lanes) * width * bytes);
-  // MindStudio can split one logical memcpy into several DMA tasks. A
-  // diagnostic-only marker separates the ID payload from counts and handles.
-  if (diagnostics) check(aclrtValueWrite(s.ready_word, 0, 0, st), "mark end of miss-ID D2H");
+  if (!ring) {
+    download(s.ids.ptr, selected, size_t(lanes) * width * bytes);
+    if (diagnostics) check(aclrtValueWrite(s.ready_word, 0, 0, st), "mark end of miss-ID D2H");
+  }
   if (slots) {
     download(s.slots.ptr, slots, size_t(lanes) * width * slot_width);
     if (diagnostics) check(aclrtValueWrite(s.ready_word, 0, 0, st), "mark end of slot-map D2H");
@@ -252,6 +263,36 @@ void Job::run() {
   const int64_t start = diagnostics ? now_ns() : 0;
   auto counts = static_cast<const int32_t *>(s.counts.ptr);
   if (ring) {
+    // The graph downloads counts before notifying us. Only this worker waits
+    // for the ID prefixes on its private stream. The graph can run the indexer.
+    auto &batch = s.id_prefixes;
+    batch.src.clear();
+    batch.dst.clear();
+    batch.sizes.clear();
+    for (int lane = 0; lane < lanes; ++lane) {
+      const int n = counts[lane * ring_header_stride];
+      if (n < 0 || n > width) throw std::runtime_error("invalid circular KV DMA miss count");
+      if (n == 0) continue;
+      const size_t offset = size_t(lane) * width * sizeof(int32_t);
+      const size_t bytes = size_t(n) * sizeof(int32_t);
+      const auto src = ring_device_ids + offset;
+      // Full neighboring rows share the same contiguous device and host layout.
+      if (!batch.src.empty() && reinterpret_cast<uintptr_t>(batch.src.back()) + batch.sizes.back() == src) {
+        batch.sizes.back() += bytes;
+      } else {
+        batch.src.push_back(reinterpret_cast<void *>(src));
+        batch.dst.push_back(static_cast<uint8_t *>(s.ids.ptr) + offset);
+        batch.sizes.push_back(bytes);
+      }
+    }
+    if (!batch.src.empty()) {
+      submit_ranges(batch, s.dma, s.device, s.id_batch_supported, ACL_MEMCPY_DEVICE_TO_HOST);
+      check(aclrtSynchronizeStream(s.dma), "complete miss-ID prefixes on worker stream");
+    }
+    if (diagnostics) {
+      id_download = {std::accumulate(batch.sizes.begin(), batch.sizes.end(), size_t{0}),
+                     batch.src.empty() ? 0. : (now_ns() - start) / 1000.};
+    }
     if (!select_ring_rows(s.rows, s.ring_ranges, static_cast<const int32_t *>(s.ids.ptr), counts, lanes, width))
       throw std::runtime_error("invalid circular KV DMA header or source token");
   } else if (index_bytes == 4)
@@ -298,7 +339,7 @@ void Job::run() {
     const int64_t submit = diagnostics ? now_ns() : 0;
     size_t calls = packet.rows ? 1 : 0;
     if (!s.stage) {
-      calls = submit_direct(s.batches[i], s.dma, s.device, s.batch_supported);
+      calls = submit_ranges(s.batches[i], s.dma, s.device, s.batch_supported, ACL_MEMCPY_HOST_TO_DEVICE);
     } else if (packet.rows) {
       auto *dest = static_cast<uint8_t *>(s.stage) + i * s.stage_size;
       check(aclrtMemcpyAsync(dest, s.stage_size, data, packet.bytes, ACL_MEMCPY_HOST_TO_DEVICE, s.dma), "KV H2D");
@@ -340,6 +381,10 @@ std::vector<size_t> Job::dma_ranges() const {
 std::vector<size_t> Job::h2d_api_calls() const {
   std::lock_guard<std::mutex> lock(sample_mutex);
   return submissions;
+}
+std::pair<size_t, double> Job::miss_id_d2h() const {
+  std::lock_guard<std::mutex> lock(sample_mutex);
+  return id_download;
 }
 std::vector<double> Job::h2d_time_us() const {
   std::vector<double> values;

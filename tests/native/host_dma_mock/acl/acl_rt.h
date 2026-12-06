@@ -25,6 +25,7 @@ int aclrtSetCurrentContext(void *);
 int aclrtCreateStream(void **);
 int aclrtDestroyStream(void *);
 int aclrtStreamGetId(void *, int32_t *);
+int aclrtSynchronizeStream(void *);
 int aclrtValueWait(void *, uint64_t, uint32_t, void *);
 int aclrtValueWrite(void *, uint64_t, uint32_t, void *);
 int aclrtMemcpyAsync(void *, size_t, const void *, size_t, aclrtMemcpyKind, void *);

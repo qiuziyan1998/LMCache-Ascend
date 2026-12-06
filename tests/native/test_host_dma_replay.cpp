@@ -5,9 +5,11 @@
 #undef NDEBUG
 #endif
 #include "../../csrc/graph/host_dma.h"
+#include "../../csrc/graph/host_dma_direct.h"
 #include "../../csrc/graph/host_dma_pack_team.h"
 #include <acl/acl_rt.h>
 #include <array>
+#include <atomic>
 #include <cassert>
 #include <condition_variable>
 #include <cstdio>
@@ -56,6 +58,8 @@ struct Stream {
 static std::mutex flag_lock;
 static std::condition_variable flag_changed;
 static bool reject_batch = false;
+static uintptr_t traced_ids = 0, traced_ids_end = 0;
+static std::atomic<size_t> id_bytes{0};
 int aclrtMallocHost(void **p, size_t n) { *p = std::malloc(n); return *p ? 0 : 1; }
 int aclrtFreeHost(void *p) { std::free(p); return 0; }
 int aclrtGetCurrentContext(void **p) { *p = nullptr; return 0; }
@@ -64,6 +68,7 @@ int aclrtSetCurrentContext(void *) { return 0; }
 int aclrtCreateStream(void **p) { *p = new Stream; return 0; }
 int aclrtDestroyStream(void *p) { delete static_cast<Stream *>(p); return 0; }
 int aclrtStreamGetId(void *, int32_t *id) { *id = 19; return 0; }
+int aclrtSynchronizeStream(void *s) { static_cast<Stream *>(s)->drain(); return 0; }
 int aclrtValueWait(void *p, uint64_t val, uint32_t cond, void *s) {
   static_cast<Stream *>(s)->add([=] {
     std::unique_lock<std::mutex> guard(flag_lock);
@@ -81,8 +86,13 @@ int aclrtValueWrite(void *p, uint64_t val, uint32_t, void *s) {
   });
   return 0;
 }
-int aclrtMemcpyAsync(void *dst, size_t capacity, const void *src, size_t n, aclrtMemcpyKind, void *s) {
+int aclrtMemcpyAsync(void *dst, size_t capacity, const void *src, size_t n, aclrtMemcpyKind kind, void *s) {
   assert(n <= capacity);
+  const auto address = reinterpret_cast<uintptr_t>(src);
+  if (kind == ACL_MEMCPY_DEVICE_TO_HOST && address >= traced_ids && address < traced_ids_end) {
+    assert(n <= traced_ids_end - address);
+    id_bytes += n;
+  }
   static_cast<Stream *>(s)->add([=] { std::memcpy(dst, src, n); });
   return 0;
 }
@@ -92,16 +102,20 @@ int aclrtLaunchHostFunc(void *s, void (*f)(void *), void *arg) {
 }
 int aclrtMemcpyBatchAsync(void **dst, size_t *cap, void **src, size_t *sizes, size_t n,
                           aclrtMemcpyBatchAttr *attrs, size_t *start, size_t na, size_t *fail, void *s) {
-  assert(n && na == 1 && start[0] == 0 && attrs->srcLoc.type == ACL_MEM_LOCATION_TYPE_HOST);
-  assert(attrs->dstLoc.type == ACL_MEM_LOCATION_TYPE_DEVICE && attrs->dstLoc.id == 0);
+  assert(n && na == 1 && start[0] == 0);
+  const bool upload = attrs->srcLoc.type == ACL_MEM_LOCATION_TYPE_HOST;
+  assert(upload ? attrs->dstLoc.type == ACL_MEM_LOCATION_TYPE_DEVICE && attrs->dstLoc.id == 0 :
+                  attrs->srcLoc.type == ACL_MEM_LOCATION_TYPE_DEVICE && attrs->srcLoc.id == 0 &&
+                  attrs->dstLoc.type == ACL_MEM_LOCATION_TYPE_HOST);
+  const auto direction = upload ? ACL_MEMCPY_HOST_TO_DEVICE : ACL_MEMCPY_DEVICE_TO_HOST;
   *fail = SIZE_MAX;
   if (reject_batch) {
     // Exercise a partially submitted batch. The worker must publish only
     // after resubmitting the full set on this stream.
-    aclrtMemcpyAsync(dst[0], cap[0], src[0], sizes[0], ACL_MEMCPY_HOST_TO_DEVICE, s);
+    aclrtMemcpyAsync(dst[0], cap[0], src[0], sizes[0], direction, s);
     return ACL_ERROR_FEATURE_UNSUPPORTED;
   }
-  for (size_t i = n; i-- > 0;) aclrtMemcpyAsync(dst[i], cap[i], src[i], sizes[i], ACL_MEMCPY_HOST_TO_DEVICE, s);
+  for (size_t i = n; i-- > 0;) aclrtMemcpyAsync(dst[i], cap[i], src[i], sizes[i], direction, s);
   return 0;
 }
 using Stamp = std::chrono::steady_clock::time_point;
@@ -249,6 +263,8 @@ void ring_replays() {
     }
   }
   job.set_destinations(dst_k, dst_pe, std::vector<int64_t>(layers, cap), k_bytes, pe_bytes);
+  traced_ids = reinterpret_cast<uintptr_t>(ids);
+  traced_ids_end = traced_ids + sizeof(ids);
   side.capture = true;
   job.begin((uintptr_t)&side, (uintptr_t)ids, 4, (uintptr_t)headers, tables, 0, 0, true);
   for (int l=0; l<layers; ++l) {
@@ -263,12 +279,13 @@ void ring_replays() {
   }
   side.capture = false;
   for (int step=0; step<120; ++step) {
-    size_t ranges = 0;
+    size_t ranges = 0, misses = 0;
     for (int r=0; r<lanes; ++r) {
       const int base = 1 + r*4;
       const int n = step%7 ? (step*5+r*3)%(width+1) : 0;
       headers[r][0] = n; headers[r][1] = cursor[r];
       headers[r][2] = base; headers[r][3] = block;
+      misses += n;
       ranges += n ? 2*(1+(cursor[r]+n > 2*width)) : 0;
       for (int i=0; i<n; ++i) {
         ids[r][i] = (step*11+i*23+r)%history;
@@ -277,11 +294,64 @@ void ring_replays() {
       }
       cursor[r] = (cursor[r]+n)%(2*width);
     }
+    id_bytes = 0;
     for (const auto &task : side.graph) side.add(task);
     side.drain();
     assert(job.dma_ranges() == std::vector<size_t>(layers,ranges));
-    assert(job.h2d_api_calls() == std::vector<size_t>(layers,ranges ? 1 : 0));
+    assert(id_bytes == misses * sizeof(int32_t));
+    const auto downloaded = job.miss_id_d2h();
+    assert(downloaded.first == id_bytes && (misses || downloaded.second == 0.));
+#if LMC_HAS_SFA_BATCH_DMA
+    const size_t expected_calls = ranges ? 1 : 0;
+#else
+    const size_t expected_calls = ranges;
+#endif
+    assert(job.h2d_api_calls() == std::vector<size_t>(layers,expected_calls));
   }
+  traced_ids = traced_ids_end = 0;
+}
+
+static void serving_width_id_download() {
+  using namespace lmc::host_dma;
+  constexpr int lanes = 16, width = 4096, block = 128, bytes = 64, slots = (lanes + 1) * block;
+  Stream side;
+  uint64_t ready = 0;
+  auto arena = std::make_shared<Arena>(lanes, width, 1, bytes, bytes, 0, (uintptr_t)&ready);
+  Job job(arena, lanes, width, 1, true);
+  alignas(64) static uint8_t k[slots][bytes], pe[slots][bytes];
+  uint8_t host_k[8][bytes], host_pe[8][bytes];
+  for (int i = 0; i < 8; ++i) {
+    std::memset(host_k[i], i + 1, bytes);
+    std::memset(host_pe[i], i + 11, bytes);
+  }
+  const int64_t source[] = {8, 8, (intptr_t)host_k, (intptr_t)host_pe};
+  std::vector<uintptr_t> handles(lanes, (uintptr_t)source);
+  std::vector<int32_t> ids(lanes * width, -1), headers(lanes * ring_header_stride);
+  job.set_destinations({(uintptr_t)k}, {(uintptr_t)pe}, {slots}, bytes, bytes);
+  side.capture = true;
+  job.begin((uintptr_t)&side, (uintptr_t)ids.data(), 4, (uintptr_t)headers.data(),
+            {(uintptr_t)handles.data()}, 0, 0, true);
+  job.wait((uintptr_t)&side, 0);
+  side.capture = false;
+  traced_ids = (uintptr_t)ids.data();
+  traced_ids_end = traced_ids + ids.size() * sizeof(int32_t);
+  for (int total : {0, 1, 128}) {
+    for (int lane = 0; lane < lanes; ++lane) {
+      const int n = total == 128 ? 8 : int(total == 1 && lane == lanes - 1);
+      auto *h = headers.data() + lane * ring_header_stride;
+      h[0] = n; h[2] = lane + 1; h[3] = block;
+      for (int j = 0; j < n; ++j) ids[lane * width + j] = j;
+    }
+    id_bytes = 0;
+    for (const auto &task : side.graph) side.add(task);
+    side.drain();
+    assert(id_bytes == size_t(total) * sizeof(int32_t));
+    assert(job.miss_id_d2h().first == id_bytes);
+    if (total) assert(k[lanes * block][0] == 1 && pe[lanes * block][0] == 11);
+    assert(job.last_sample()[5] == total * (2 * bytes));
+  }
+  traced_ids = traced_ids_end = 0;
+  std::puts("PASS 16x4096 ring: 0/1/128 misses downloaded 0/4/512 ID bytes, capacity 262144 bytes");
 }
 
 int main() {
@@ -293,6 +363,7 @@ int main() {
   reject_batch = false;
   replays<int32_t, 1536, 12, true>();
   ring_replays();
-  std::puts("PASS ring DMA: three layers, two request-private rings, wrap and zero transfers, exact K/PE bytes");
+  serving_width_id_download();
+  std::puts("PASS ring DMA: 120 replays, exact per-replay miss-ID D2H bytes, three layers, wrap and byte-exact K/PE");
   std::puts("PASS staged and direct four-layer asynchronous replays, bit-exact K/PE and untouched scratch holes");
 }
