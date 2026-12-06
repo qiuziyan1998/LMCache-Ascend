@@ -59,7 +59,8 @@ static std::mutex flag_lock;
 static std::condition_variable flag_changed;
 static bool reject_batch = false;
 static uintptr_t traced_ids = 0, traced_ids_end = 0;
-static std::atomic<size_t> id_bytes{0};
+static Stream *id_graph_stream = nullptr;
+static std::atomic<size_t> id_bytes{0}, id_copies{0};
 int aclrtMallocHost(void **p, size_t n) { *p = std::malloc(n); return *p ? 0 : 1; }
 int aclrtFreeHost(void *p) { std::free(p); return 0; }
 int aclrtGetCurrentContext(void **p) { *p = nullptr; return 0; }
@@ -68,7 +69,6 @@ int aclrtSetCurrentContext(void *) { return 0; }
 int aclrtCreateStream(void **p) { *p = new Stream; return 0; }
 int aclrtDestroyStream(void *p) { delete static_cast<Stream *>(p); return 0; }
 int aclrtStreamGetId(void *, int32_t *id) { *id = 19; return 0; }
-int aclrtSynchronizeStream(void *s) { static_cast<Stream *>(s)->drain(); return 0; }
 int aclrtValueWait(void *p, uint64_t val, uint32_t cond, void *s) {
   static_cast<Stream *>(s)->add([=] {
     std::unique_lock<std::mutex> guard(flag_lock);
@@ -88,12 +88,15 @@ int aclrtValueWrite(void *p, uint64_t val, uint32_t, void *s) {
 }
 int aclrtMemcpyAsync(void *dst, size_t capacity, const void *src, size_t n, aclrtMemcpyKind kind, void *s) {
   assert(n <= capacity);
-  const auto address = reinterpret_cast<uintptr_t>(src);
-  if (kind == ACL_MEMCPY_DEVICE_TO_HOST && address >= traced_ids && address < traced_ids_end) {
-    assert(n <= traced_ids_end - address);
-    id_bytes += n;
-  }
-  static_cast<Stream *>(s)->add([=] { std::memcpy(dst, src, n); });
+  static_cast<Stream *>(s)->add([=] {
+    const auto address = reinterpret_cast<uintptr_t>(src);
+    if (kind == ACL_MEMCPY_DEVICE_TO_HOST && address >= traced_ids && address < traced_ids_end) {
+      assert(s == id_graph_stream && address == traced_ids && n == traced_ids_end - traced_ids);
+      ++id_copies;
+      id_bytes += n;
+    }
+    std::memcpy(dst, src, n);
+  });
   return 0;
 }
 int aclrtLaunchHostFunc(void *s, void (*f)(void *), void *arg) {
@@ -265,6 +268,7 @@ void ring_replays() {
   job.set_destinations(dst_k, dst_pe, std::vector<int64_t>(layers, cap), k_bytes, pe_bytes);
   traced_ids = reinterpret_cast<uintptr_t>(ids);
   traced_ids_end = traced_ids + sizeof(ids);
+  id_graph_stream = &side;
   side.capture = true;
   job.begin((uintptr_t)&side, (uintptr_t)ids, 4, (uintptr_t)headers, tables, 0, 0, true);
   for (int l=0; l<layers; ++l) {
@@ -295,12 +299,15 @@ void ring_replays() {
       cursor[r] = (cursor[r]+n)%(2*width);
     }
     id_bytes = 0;
+    id_copies = 0;
     for (const auto &task : side.graph) side.add(task);
     side.drain();
     assert(job.dma_ranges() == std::vector<size_t>(layers,ranges));
-    assert(id_bytes == misses * sizeof(int32_t));
+    assert(id_copies == 1 && id_bytes == sizeof(ids));
     const auto downloaded = job.miss_id_d2h();
-    assert(downloaded.first == id_bytes && (misses || downloaded.second == 0.));
+    assert(downloaded.first == id_bytes && downloaded.second == 0.0);
+    const auto sample = job.last_sample();
+    for (int l = 0; l < layers; ++l) assert(sample[5 + 4 * l] == misses * (k_bytes + pe_bytes));
 #if LMC_HAS_SFA_BATCH_DMA
     const size_t expected_calls = ranges ? 1 : 0;
 #else
@@ -309,15 +316,16 @@ void ring_replays() {
     assert(job.h2d_api_calls() == std::vector<size_t>(layers,expected_calls));
   }
   traced_ids = traced_ids_end = 0;
+  id_graph_stream = nullptr;
 }
 
-static void serving_width_id_download() {
+static void serving_width_id_download(bool diagnostics) {
   using namespace lmc::host_dma;
   constexpr int lanes = 16, width = 4096, block = 128, bytes = 64, slots = (lanes + 1) * block;
   Stream side;
   uint64_t ready = 0;
   auto arena = std::make_shared<Arena>(lanes, width, 1, bytes, bytes, 0, (uintptr_t)&ready);
-  Job job(arena, lanes, width, 1, true);
+  Job job(arena, lanes, width, 1, diagnostics);
   alignas(64) static uint8_t k[slots][bytes], pe[slots][bytes];
   uint8_t host_k[8][bytes], host_pe[8][bytes];
   for (int i = 0; i < 8; ++i) {
@@ -335,7 +343,9 @@ static void serving_width_id_download() {
   side.capture = false;
   traced_ids = (uintptr_t)ids.data();
   traced_ids_end = traced_ids + ids.size() * sizeof(int32_t);
-  for (int total : {0, 1, 128}) {
+  id_graph_stream = &side;
+  for (int total : {0, 1, 128, 0}) {
+    std::fill(ids.begin(), ids.end(), -1);
     for (int lane = 0; lane < lanes; ++lane) {
       const int n = total == 128 ? 8 : int(total == 1 && lane == lanes - 1);
       auto *h = headers.data() + lane * ring_header_stride;
@@ -343,15 +353,20 @@ static void serving_width_id_download() {
       for (int j = 0; j < n; ++j) ids[lane * width + j] = j;
     }
     id_bytes = 0;
+    id_copies = 0;
     for (const auto &task : side.graph) side.add(task);
     side.drain();
-    assert(id_bytes == size_t(total) * sizeof(int32_t));
-    assert(job.miss_id_d2h().first == id_bytes);
+    assert(id_copies == 1 && id_bytes == ids.size() * sizeof(int32_t));
     if (total) assert(k[lanes * block][0] == 1 && pe[lanes * block][0] == 11);
-    assert(job.last_sample()[5] == total * (2 * bytes));
+    if (diagnostics) {
+      assert(job.miss_id_d2h().first == id_bytes && job.miss_id_d2h().second == 0.0);
+      assert(job.last_sample()[5] == total * (2 * bytes));
+    }
   }
   traced_ids = traced_ids_end = 0;
-  std::puts("PASS 16x4096 ring: 0/1/128 misses downloaded 0/4/512 ID bytes, capacity 262144 bytes");
+  id_graph_stream = nullptr;
+  std::printf("PASS 16x4096 ring (diagnostics=%d): 0/1/128/0 misses, one 262144-byte ID D2H per replay\n",
+              diagnostics);
 }
 
 int main() {
@@ -363,7 +378,8 @@ int main() {
   reject_batch = false;
   replays<int32_t, 1536, 12, true>();
   ring_replays();
-  serving_width_id_download();
-  std::puts("PASS ring DMA: 120 replays, exact per-replay miss-ID D2H bytes, three layers, wrap and byte-exact K/PE");
+  serving_width_id_download(false);
+  serving_width_id_download(true);
+  std::puts("PASS ring DMA: 120 replays, one full miss-ID D2H shared by three layers, wrap and byte-exact K/PE");
   std::puts("PASS staged and direct four-layer asynchronous replays, bit-exact K/PE and untouched scratch holes");
 }

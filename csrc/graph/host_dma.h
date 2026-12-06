@@ -58,6 +58,6 @@ private:
   std::unique_ptr<Timing> timing;
   std::vector<double> sample;
   std::vector<size_t> ranges, submissions;
-  std::pair<size_t, double> id_download{};
+  size_t downloaded_id_bytes = 0;
 };
 } // namespace lmc::host_dma

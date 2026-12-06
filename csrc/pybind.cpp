@@ -310,7 +310,7 @@ PYBIND11_MODULE(c_ops, m) {
       })
       .def("dma_ranges", &Job::dma_ranges)
       .def("h2d_api_calls", &Job::h2d_api_calls)
-      .def("miss_id_d2h", &Job::miss_id_d2h, "Valid miss-ID bytes and worker elapsed microseconds for their download")
+      .def("miss_id_d2h", &Job::miss_id_d2h, "Ring miss-ID bytes transferred and worker wait in microseconds")
       .def("scatter", [](Job &j, int layer, int64_t limit, torch::Tensor stage, torch::Tensor slots,
                          torch::Tensor k, torch::Tensor pe) {
         TORCH_CHECK(k.dim() == 4 && pe.dim() == 4 && stage.scalar_type() == at::kByte &&
