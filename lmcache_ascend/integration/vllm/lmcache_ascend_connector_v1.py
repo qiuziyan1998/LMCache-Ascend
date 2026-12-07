@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # Standard
+from collections.abc import Callable
 from copy import deepcopy
 import os
 from typing import Any, TYPE_CHECKING, Optional
@@ -242,6 +243,12 @@ class LMCacheAscendConnectorV1Dynamic(LMCacheConnectorV1Dynamic):
         seal = getattr(self._lmcache_engine, "seal_sparse_destination_layout", None)
         if callable(seal):
             seal()
+
+    def set_sparse_host_source_preparer(
+        self, prepare: Callable[[PreparedSparseSource], None]
+    ) -> None:
+        """Let cold loads prepare the CPU descriptors used by captured ring DMA."""
+        self._lmcache_engine.prepare_sparse_host_source = prepare
 
     def get_remote_fill_placement_info(
         self,

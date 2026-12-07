@@ -150,7 +150,8 @@ class HostDmaSourceTable:
                 transfer.host_dma_lanes = row[:capacity]
         self.last_upload = None
 
-    def _addresses(self, source):
+    def source_addresses(self, source) -> np.ndarray:
+        """Return the source-owned CPU descriptor addresses for this graph layout."""
         cache = _descriptor_cache(source)
         result = cache.get(self.cache_key)
         if result is None:
@@ -181,7 +182,8 @@ class HostDmaSourceTable:
             if not 0 <= lane < self.capacity:
                 raise ValueError("host DMA lane exceeds the captured request capacity")
             source = sources[lane] if lane < len(sources) else None
-            updates.append((lane, 0 if source is None else self._addresses(source)))
+            addresses = 0 if source is None else self.source_addresses(source)
+            updates.append((lane, addresses))
         # publish() copies into an immutable C++ snapshot before returning.
         # Only the device-table path needs fresh staging for an in-flight H2D.
         stage = self.last_upload if self.native is not None else None
@@ -233,9 +235,11 @@ class HostDmaPool:
         self.pack_team = None
         self.arenas = {}
         self.source_tables = {}
+        self._ring_source_table = None
         self.stream = None
 
     def clear(self):
+        self._ring_source_table = None
         self.arenas.clear()
         for table in self.source_tables.values():
             for _, transfer in table.entries:
@@ -247,9 +251,18 @@ class HostDmaPool:
     def register_sources(self, capacity, entries):
         table = self.source_tables.get(capacity)
         if table is None:
-            self.source_tables[capacity] = HostDmaSourceTable(
-                capacity, entries, ring=self.ring
-            )
+            table = HostDmaSourceTable(capacity, entries, ring=self.ring)
+            if self.ring:
+                if not self.source_tables:
+                    self._ring_source_table = table
+                elif (
+                    self._ring_source_table is not None
+                    and self._ring_source_table.cache_key != table.cache_key
+                ):
+                    # The producer has no batch shape yet. Bind shape-specific
+                    # layouts once the runner selects the actual graph.
+                    self._ring_source_table = None
+            self.source_tables[capacity] = table
         elif len(table.entries) != len(entries) or any(
             old_layer != layer or old is not transfer
             for (old_layer, old), (layer, transfer) in zip(
@@ -257,6 +270,12 @@ class HostDmaPool:
             )
         ):
             raise RuntimeError("host DMA source rows changed after graph capture")
+
+    def prepare_ring_source(self, source) -> None:
+        """Build the source-owned CPU descriptors before the graph binds its lanes."""
+        table = self._ring_source_table
+        if table is not None:
+            table.source_addresses(source)
 
     def group(
         self, edges, width, *, diagnostics=False, single_thread_pack=False, direct=False

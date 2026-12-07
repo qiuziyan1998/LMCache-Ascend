@@ -291,6 +291,62 @@ def test_host_dma_all_shared_layers_take_one_asynchronous_table_copy(
     assert not pool.source_tables and all(t.host_dma_lanes is None for _, t in entries)
 
 
+def test_ring_producer_prepares_once_across_capacities_without_publishing(
+    host_dma_module, monkeypatch
+):
+    native = Mock()
+    monkeypatch.setitem(
+        sys.modules,
+        "lmcache_ascend",
+        SimpleNamespace(c_ops=SimpleNamespace(HostDmaSourceTable=lambda *args: native)),
+    )
+    pool = host_dma_module.HostDmaPool(1, ring=True)
+
+    def entries(k_bytes=32):
+        return (
+            (
+                0,
+                SimpleNamespace(
+                    device=torch.device("cpu"),
+                    max_tokens=64,
+                    chunk_size=16,
+                    k_bytes=k_bytes,
+                    pe_bytes=8,
+                    validate_source=Mock(),
+                ),
+            ),
+        )
+
+    source = make_source([1024], [12])
+    source.host_dma_descriptors, source.physical_chunk_token_counts = None, ()
+    source.host_dma_pointer_loader = Mock(return_value=torch.tensor([[1024]]))
+    for capacity in (2, 16):
+        pool.register_sources(capacity, entries())
+    pool.prepare_ring_source(source)
+    source.host_dma_pointer_loader.assert_called_once()
+    native.publish.assert_not_called()
+    addresses = []
+    for table in pool.source_tables.values():
+        table.upload(table.prepare_upload((source,)))
+        addresses.append(int(table.last_upload[0, 0]))
+    assert addresses[0] == addresses[1]
+    assert list((ctypes.c_int64 * 4).from_address(addresses[0])) == [12, 16, 1024, 1408]
+    assert native.publish.call_count == 2
+
+    different = entries(k_bytes=64)
+    pool.register_sources(4, different)
+    replacement = make_source([2048], [12])
+    replacement.host_dma_descriptors, replacement.physical_chunk_token_counts = None, ()
+    replacement.host_dma_pointer_loader = Mock(return_value=torch.tensor([[2048]]))
+    pool.prepare_ring_source(replacement)
+    replacement.host_dma_pointer_loader.assert_not_called()
+    table = pool.source_tables[4]
+    stage = table.prepare_upload((replacement,))
+    ptr = int(stage[0, 0])
+    assert list((ctypes.c_int64 * 4).from_address(ptr)) == [12, 16, 2048, 2816]
+    assert native.publish.call_count == 2
+
+
 def test_concurrent_cold_binds_publish_the_same_live_cpu_descriptor(host_dma_module):
     table_pool = host_dma_module.HostDmaPool(1)
     for capacity in (2, 16):
