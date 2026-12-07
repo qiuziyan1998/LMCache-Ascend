@@ -29,7 +29,7 @@ private:
     size_t boundary(int slice) const { return rows.size() * slice / threads; }
   };
   void stop();
-  void serve(int index);
+  void serve();
   void copy_slice(const Work &work, int index);
   const bool size_adaptive_;
   std::vector<int> written_;
@@ -38,7 +38,7 @@ private:
   std::condition_variable start_, done_;
   uint64_t generation_ = 0;
   const Work *current_ = nullptr;
-  int active_ = 0, remaining_ = 0;
+  int next_slice_ = 0, remaining_ = 0;
   bool stopping_ = false;
 };
 } // namespace lmc::host_dma

@@ -61,6 +61,7 @@ static bool reject_batch = false;
 static uintptr_t traced_ids = 0, traced_ids_end = 0;
 static Stream *id_graph_stream = nullptr;
 static std::atomic<size_t> id_bytes{0}, id_copies{0};
+static std::atomic<size_t> downloads{0}, worker_publications{0};
 int aclrtMallocHost(void **p, size_t n) { *p = std::malloc(n); return *p ? 0 : 1; }
 int aclrtFreeHost(void *p) { std::free(p); return 0; }
 int aclrtGetCurrentContext(void **p) { *p = nullptr; return 0; }
@@ -81,6 +82,7 @@ int aclrtValueWait(void *p, uint64_t val, uint32_t cond, void *s) {
 }
 int aclrtValueWrite(void *p, uint64_t val, uint32_t, void *s) {
   static_cast<Stream *>(s)->add([=] {
+    if (val) ++worker_publications;
     { std::lock_guard<std::mutex> g(flag_lock); *static_cast<uint64_t *>(p) = val; }
     flag_changed.notify_all();
   });
@@ -90,6 +92,7 @@ int aclrtMemcpyAsync(void *dst, size_t capacity, const void *src, size_t n, aclr
   assert(n <= capacity);
   static_cast<Stream *>(s)->add([=] {
     const auto address = reinterpret_cast<uintptr_t>(src);
+    if (kind == ACL_MEMCPY_DEVICE_TO_HOST) ++downloads;
     if (kind == ACL_MEMCPY_DEVICE_TO_HOST && address >= traced_ids && address < traced_ids_end) {
       assert(s == id_graph_stream && address == traced_ids && n == traced_ids_end - traced_ids);
       ++id_copies;
@@ -369,6 +372,73 @@ static void serving_width_id_download(bool diagnostics) {
               diagnostics);
 }
 
+// Queue every binding and replay before allowing either FIFO to execute. The
+// root forks the feeder and joins all consumers before publishing the next
+// binding, just like the captured serving graph.
+static void queued_host_bindings() {
+  using namespace lmc::host_dma;
+  constexpr int layers = 3, bytes = 64, slots = 4, versions = 3;
+  Stream root, feeder;
+  uint64_t ready = 0;
+  auto arena = std::make_shared<Arena>(1, 1, layers, bytes, bytes, 0, (uintptr_t)&ready);
+  Job job(arena, 1, 1, layers, false);
+  auto sources = std::make_shared<SourceTable>(layers, 1);
+  job.set_source_table(sources, {2, 0, 1});
+  alignas(64) uint8_t k[layers][slots][bytes]{}, pe[layers][slots][bytes]{};
+  std::vector<uintptr_t> dst_k, dst_pe;
+  for (int l = 0; l < layers; ++l) {
+    dst_k.push_back((uintptr_t)k[l]);
+    dst_pe.push_back((uintptr_t)pe[l]);
+  }
+  job.set_destinations(dst_k, dst_pe, std::vector<int64_t>(layers, slots), bytes, bytes);
+  alignas(64) int32_t ids[1]{}, header[ring_header_stride]{};
+  header[2] = 1;
+  header[3] = 1;
+  feeder.capture = true;
+  job.begin((uintptr_t)&feeder, (uintptr_t)ids, 4, (uintptr_t)header, {}, 0, 0, true);
+  for (int l = 0; l < layers; ++l) job.wait((uintptr_t)&feeder, l);
+  feeder.capture = false;
+
+  uint8_t host_k[versions][layers][bytes], host_pe[versions][layers][bytes];
+  int64_t descriptors[versions][layers][4];
+  std::promise<void> start, fork[versions], join[versions];
+  auto release = start.get_future();
+  root.add([&] { release.wait(); });
+  downloads = worker_publications = 0;
+  for (int v = 0; v < versions; ++v) {
+    int64_t rows[layers];
+    for (int r = 0; r < layers; ++r) {
+      const int value = 1 + 10 * v + r;
+      std::memset(host_k[v][r], value, bytes);
+      std::memset(host_pe[v][r], value + 100, bytes);
+      auto *d = descriptors[v][r];
+      d[0] = d[1] = 1;
+      d[2] = (intptr_t)host_k[v][r]; d[3] = (intptr_t)host_pe[v][r];
+      rows[r] = (intptr_t)d;
+    }
+    sources->publish((uintptr_t)&root, rows, layers);
+    std::fill(rows, rows + layers, 0);
+    root.add([&, v] { header[0] = v == 1 ? 0 : 1; fork[v].set_value(); });
+    feeder.add([&, v] { fork[v].get_future().wait(); });
+    for (const auto &task : feeder.graph) feeder.add(task);
+    feeder.add([&, v] {
+      for (int l = 0; l < layers; ++l) {
+        const int expected = 1 + 10 * (v == 1 ? 0 : v) + (l + 2) % layers;
+        for (int i = 0; i < bytes; ++i) {
+          assert(k[l][1][i] == expected && pe[l][1][i] == expected + 100);
+        }
+      }
+      join[v].set_value();
+    });
+    root.add([&, v] { join[v].get_future().wait(); });
+  }
+  start.set_value();
+  root.drain();
+  feeder.drain();
+  assert(downloads == versions * 2 && worker_publications == layers * 2 + 1);
+  std::puts("PASS queued binding changes: two metadata D2H per group, empty group one publish, byte-exact K/PE");
+}
+
 int main() {
   replays<int32_t>(); replays<int64_t>();
   replays<int32_t, 1536, 12>(); replays<int64_t, 1536, 12>();
@@ -380,6 +450,7 @@ int main() {
   ring_replays();
   serving_width_id_download(false);
   serving_width_id_download(true);
+  queued_host_bindings();
   std::puts("PASS ring DMA: 120 replays, one full miss-ID D2H shared by three layers, wrap and byte-exact K/PE");
   std::puts("PASS staged and direct four-layer asynchronous replays, bit-exact K/PE and untouched scratch holes");
 }

@@ -117,6 +117,8 @@ class SparseGraphTransfer:
             * kv_caches[1].element_size()
         )
         self.host_dma_lanes = None
+        # One transfer can belong to several captured keys at this capacity.
+        self.device_source_read = False
 
     def enable_host_dma(self) -> None:
         """Called during graph preparation before binding live requests."""
@@ -131,7 +133,7 @@ class SparseGraphTransfer:
             raise ValueError("Use bind_batch for multiple request lanes")
         self.bind_batch((source,), layer_id)
 
-    def _validate_source(self, source: PreparedSparseSource, layer_id: int) -> None:
+    def validate_source(self, source: PreparedSparseSource, layer_id: int) -> None:
         counts = source.chunk_token_counts
         if (
             not counts
@@ -196,6 +198,7 @@ class SparseGraphTransfer:
         *,
         lanes: tuple[int, ...] | None = None,
         bind_host_dma: bool = True,
+        bind_limits: bool = True,
     ) -> None:
         """Bind ordered request lanes; None and padded lanes cannot transfer KV."""
         if len(sources) > self.request_capacity:
@@ -215,7 +218,7 @@ class SparseGraphTransfer:
         for lane in selected:
             source = sources[lane] if lane < len(sources) else None
             if source is not None:
-                self._validate_source(source, layer_id)
+                self.validate_source(source, layer_id)
                 if host_lanes is not None:
                     from lmcache_ascend.v1.npu_connector.host_dma import (
                         source_descriptor,
@@ -226,7 +229,8 @@ class SparseGraphTransfer:
                     )
         if lanes is None:
             self.ptrs.zero_()
-            self.valid_tokens.zero_()
+            if bind_limits:
+                self.valid_tokens.zero_()
             if host_lanes is not None:
                 host_lanes.zero_()
         for lane in selected:
@@ -241,7 +245,8 @@ class SparseGraphTransfer:
                     self.ptrs[
                         :, lane * self.capacity : (lane + 1) * self.capacity
                     ].zero_()
-                    self.valid_tokens[lane].zero_()
+                    if bind_limits:
+                        self.valid_tokens[lane].zero_()
                 continue
             counts = source.chunk_token_counts
             layer = source.layers[layer_id]
@@ -252,7 +257,8 @@ class SparseGraphTransfer:
             pairs = getattr(source, "graph_pointer_pairs", None)
             if pairs is not None and pairs[0] == self.k_bytes:
                 self.ptrs[:, start:end].copy_(pairs[1][:, layer_id, :])
-                self.valid_tokens[lane].fill_(source.total_tokens)
+                if bind_limits:
+                    self.valid_tokens[lane].fill_(source.total_tokens)
                 continue
             self.ptrs[0, start:end].copy_(layer.chunk_ptrs_npu)
             # Validation guarantees full physical chunks except possibly the tail.
@@ -267,7 +273,8 @@ class SparseGraphTransfer:
                 self.ptrs[1, end - 1 : end].add_(
                     (tail_capacity - self.chunk_size) * self.k_bytes
                 )
-            self.valid_tokens[lane].fill_(source.total_tokens)
+            if bind_limits:
+                self.valid_tokens[lane].fill_(source.total_tokens)
 
     def load(
         self,
@@ -288,6 +295,7 @@ class SparseGraphTransfer:
             or counts.shape[0] != self.request_capacity
         ):
             raise ValueError("Graph payload does not match request capacity")
+        self.device_source_read = True
         sparse_graph_kv_transfer(
             self.state,
             slots,
@@ -321,6 +329,7 @@ class SparseGraphTransfer:
     ) -> None:
         from lmcache_ascend import c_ops
 
+        self.device_source_read = True
         c_ops.publish_sparse_copy_plan(
             counts, dense_counts, self.valid_tokens, plan,
             row_width, pieces, max_aiv_cores,

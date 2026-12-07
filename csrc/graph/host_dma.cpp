@@ -4,6 +4,7 @@
 #include "host_dma_pack_team.h"
 #include "host_dma_direct.h"
 #include <acl/acl_rt.h>
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cstdio>
@@ -67,6 +68,35 @@ size_t submit_direct(DirectBatch &batch, aclrtStream stream, int32_t device, boo
   return calls + batch.sizes.size();
 }
 } // namespace
+SourceTable::SourceTable(int rows, int lanes) : rows(rows), lanes(lanes) {
+  if (rows <= 0 || lanes <= 0 || int64_t(rows) * lanes >= INT32_MAX)
+    throw std::invalid_argument("invalid host source table dimensions");
+  current_ = std::make_shared<const std::vector<uintptr_t>>(size_t(rows) * lanes, 0);
+}
+
+void SourceTable::publish(uintptr_t stream, const int64_t *values, size_t count) {
+  if (!values || count != size_t(rows) * lanes)
+    throw std::invalid_argument("invalid host source table update");
+  struct Update {
+    std::shared_ptr<SourceTable> table;
+    std::shared_ptr<const std::vector<uintptr_t>> snapshot;
+  };
+  // Copy into ordinary C++ storage before enqueue. The callback uses neither
+  // Python nor ACL; it remains valid even if its submitting binding is retired.
+  auto update = new Update{shared_from_this(),
+                           std::make_shared<const std::vector<uintptr_t>>(values, values + count)};
+  auto publish = [](void *cookie) {
+    std::unique_ptr<Update> update(static_cast<Update *>(cookie));
+    std::atomic_store_explicit(&update->table->current_, std::move(update->snapshot),
+                               std::memory_order_release);
+  };
+  const auto rc = aclrtLaunchHostFunc(reinterpret_cast<aclrtStream>(stream), publish, update);
+  if (rc != ACL_SUCCESS) {
+    delete update;
+    check(rc, "publish host source table");
+  }
+}
+
 struct Job::Timing {
   explicit Timing(int layers) : begin(layers), end(layers) {}
   std::vector<Timer> begin, end;
@@ -199,6 +229,16 @@ void Job::set_destinations(const std::vector<uintptr_t> &k, const std::vector<ui
   dst_pe = pe;
   slot_counts = capacities;
 }
+void Job::set_source_table(std::shared_ptr<SourceTable> table, std::vector<int> rows) {
+  if (index_bytes || !table || table->lanes < lanes || int(rows.size()) != layers)
+    throw std::invalid_argument("invalid host DMA source table binding");
+  for (int row : rows) {
+    if (row < 0 || row >= table->rows) throw std::out_of_range("invalid host source row");
+  }
+  source_table = std::move(table);
+  source_rows = std::move(rows);
+}
+
 Job::~Job() {
   auto &s = *arena->impl;
   std::unique_lock<std::mutex> lock(s.mutex);
@@ -218,7 +258,8 @@ void Job::notify(void *cookie) {
 void Job::begin(uintptr_t stream, uintptr_t selected, int bytes, uintptr_t counts,
                 const std::vector<uintptr_t> &tables, uintptr_t slots, int slot_width, bool circular) {
   auto &s = *arena->impl;
-  if ((bytes != 4 && bytes != 8) || !selected || !counts || int(tables.size()) != layers ||
+  if ((bytes != 4 && bytes != 8) || !selected || !counts ||
+      (source_table ? !tables.empty() : int(tables.size()) != layers) ||
       (index_bytes && index_bytes != bytes) || (s.stage && slots) ||
       (circular && (s.stage || slots || bytes != 4 || dst_k.empty())) ||
       (!s.stage && !circular && (!slots || dst_k.empty() || (slot_width != 4 && slot_width != 8))) ||
@@ -244,7 +285,7 @@ void Job::begin(uintptr_t stream, uintptr_t selected, int bytes, uintptr_t count
     if (diagnostics) check(aclrtValueWrite(s.ready_word, 0, 0, st), "mark end of slot-map D2H");
   }
   download(s.counts.ptr, counts, size_t(lanes) * (ring ? ring_header_stride : 1) * sizeof(int32_t));
-  for (int i = 0; i < layers; ++i) download(s.table(i), tables.at(i), size_t(lanes) * sizeof(uintptr_t));
+  for (size_t i = 0; i < tables.size(); ++i) download(s.table(i), tables[i], size_t(lanes) * sizeof(uintptr_t));
   check(aclrtLaunchHostFunc(st, &Job::notify, this), "capture plan notification");
 }
 void Job::run() {
@@ -256,6 +297,11 @@ void Job::run() {
   if (ring) {
     if (!select_ring_rows(s.rows, s.ring_ranges, static_cast<const int32_t *>(s.ids.ptr), counts, lanes, width))
       throw std::runtime_error("invalid circular KV DMA header or source token");
+    if (s.rows.empty() && !diagnostics) {
+      // All consumers share these misses and wait for ready >= their layer.
+      check(aclrtValueWrite(s.ready_word, layers, 0, s.dma), "publish empty ring group");
+      return;
+    }
     if (diagnostics) downloaded_id_bytes = size_t(lanes) * width * sizeof(int32_t);
   } else if (index_bytes == 4)
     select_rows(s.rows, static_cast<const int32_t *>(s.ids.ptr), counts, lanes, width);
@@ -270,9 +316,12 @@ void Job::run() {
     sample[0] = (start - notified_ns) / 1000.;
     sample[1] = (before_pack - start) / 1000.;
   }
+  const auto snapshot = source_table
+      ? std::atomic_load_explicit(&source_table->current_, std::memory_order_acquire) : nullptr;
   for (int i = 0; i < layers; ++i) {
     auto data = static_cast<uint8_t *>(s.packets[i].ptr);
-    const auto *tables = static_cast<const uintptr_t *>(s.table(i));
+    const auto *tables = snapshot ? snapshot->data() + size_t(source_rows[i]) * source_table->lanes
+                                  : static_cast<const uintptr_t *>(s.table(i));
     Packet packet{};
     if (s.stage) {
       packet = pack_team ? pack_team->pack(data, s.rows, tables, s.k_bytes, s.pe_bytes)

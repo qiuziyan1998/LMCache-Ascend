@@ -111,9 +111,9 @@ def source_descriptor(source, layer_id, chunk_size, k_bytes, pe_bytes):
 
 
 class HostDmaSourceTable:
-    """Fixed device rows captured by HostDmaJob, updated in one submission."""
+    """Publish one source snapshot for all captured jobs at a request capacity."""
 
-    def __init__(self, capacity, entries):
+    def __init__(self, capacity, entries, *, ring=False):
         self.capacity = capacity
         self.entries = entries
         self.layer_ids = tuple(i for i, _ in entries)
@@ -127,17 +127,36 @@ class HostDmaSourceTable:
         # Match the native metadata D2H buffer's 64-byte row alignment, even
         # when a graph captures fewer than eight request lanes.
         stride = (capacity + 7) // 8 * 8
-        self.device_rows = torch.zeros(
-            (len(entries), stride), dtype=torch.int64, device=entries[0][1].device
-        )
-        for row, (_, transfer) in zip(self.device_rows.unbind(), entries, strict=True):
-            transfer.host_dma_lanes = row[:capacity]
+        self.native = None
+        self.shape = (len(entries), capacity if ring else stride)
+        if ring:
+            from lmcache_ascend import c_ops
+
+            if not hasattr(c_ops, "HostDmaSourceTable"):
+                raise RuntimeError(
+                    "Rebuild LMCache-Ascend for circular KV host sources"
+                )
+            self.native = c_ops.HostDmaSourceTable(*self.shape)
+            self.row_by_transfer = {id(t): row for row, (_, t) in enumerate(entries)}
+            self.cache_key += (entries[0][1].device, entries[0][1].max_tokens)
+            self.device_rows = None
+        else:
+            self.device_rows = torch.zeros(
+                self.shape, dtype=torch.int64, device=entries[0][1].device
+            )
+            for row, (_, transfer) in zip(
+                self.device_rows.unbind(), entries, strict=True
+            ):
+                transfer.host_dma_lanes = row[:capacity]
         self.last_upload = None
 
     def _addresses(self, source):
         cache = _descriptor_cache(source)
         result = cache.get(self.cache_key)
         if result is None:
+            if self.native is not None:
+                for layer, transfer in self.entries:
+                    transfer.validate_source(source, layer)
             words = _descriptor_words(
                 source,
                 self.layer_ids,
@@ -152,38 +171,51 @@ class HostDmaSourceTable:
         return result[1]
 
     def prepare_upload(self, sources, lanes=None):
-        # Do not refill an in-flight H2D source. The root retains this snapshot
-        # through its existing completion event, including failed partial binds.
         if len(sources) > self.capacity:
             raise ValueError("host DMA sources exceed the captured request capacity")
-        stage = torch.empty(
-            self.device_rows.shape,
-            dtype=torch.int64,
-            device="cpu",
-            pin_memory=self.device_rows.device.type != "cpu",
-        )
-        rows = stage.numpy()
-        if lanes is None or self.last_upload is None:
-            rows.fill(0)
+        full = lanes is None or self.last_upload is None
+        if full:
             lanes = range(len(sources))
-        else:
-            np.copyto(rows, self.last_upload.numpy())
+        updates = []
         for lane in lanes:
             if not 0 <= lane < self.capacity:
                 raise ValueError("host DMA lane exceeds the captured request capacity")
             source = sources[lane] if lane < len(sources) else None
-            rows[:, lane] = 0 if source is None else self._addresses(source)
+            updates.append((lane, 0 if source is None else self._addresses(source)))
+        # publish() copies into an immutable C++ snapshot before returning.
+        # Only the device-table path needs fresh staging for an in-flight H2D.
+        stage = self.last_upload if self.native is not None else None
+        if stage is None:
+            stage = torch.empty(
+                self.shape,
+                dtype=torch.int64,
+                device="cpu",
+                pin_memory=(
+                    self.device_rows is not None
+                    and self.device_rows.device.type != "cpu"
+                ),
+            )
+        rows = stage.numpy()
+        if full:
+            rows.fill(0)
+        elif self.native is None:
+            np.copyto(rows, self.last_upload.numpy())
+        for lane, addresses in updates:
+            rows[:, lane] = addresses
         return stage
 
     def upload(self, stage):
-        self.device_rows.copy_(stage, non_blocking=True)
+        if self.native is None:
+            self.device_rows.copy_(stage, non_blocking=True)
+        else:
+            self.native.publish(stage)
         self.last_upload = stage
 
 
 class HostDmaPool:
     """Reuse packing arenas across groups ordered on the worker's graph-side FIFO."""
 
-    def __init__(self, pack_threads=4):
+    def __init__(self, pack_threads=4, *, ring=False):
         if pack_threads < 1:
             raise ValueError("host DMA pack thread count must be positive")
         available = (
@@ -192,6 +224,7 @@ class HostDmaPool:
             else os.cpu_count()
         )
         self.pack_threads = min(pack_threads, available or 1)
+        self.ring = ring
         # Typed DMA uses the same participation rule as an explicit thread count.
         self.size_adaptive = (
             "VLLM_ASCEND_SFA_HOST_PACK_THREADS" not in os.environ
@@ -214,7 +247,9 @@ class HostDmaPool:
     def register_sources(self, capacity, entries):
         table = self.source_tables.get(capacity)
         if table is None:
-            self.source_tables[capacity] = HostDmaSourceTable(capacity, entries)
+            self.source_tables[capacity] = HostDmaSourceTable(
+                capacity, entries, ring=self.ring
+            )
         elif len(table.entries) != len(entries) or any(
             old_layer != layer or old is not transfer
             for (old_layer, old), (layer, transfer) in zip(
@@ -247,6 +282,8 @@ class HostDmaPool:
         device = k.device
         sizes = tuple(t.shape[2] * t.shape[3] * t.element_size() for t in (k, pe))
         lanes = edges[0].transfer.request_capacity
+        table = self.source_tables.get(lanes)
+        host_sources = table is not None and table.native is not None
         if width <= 0 or any(n <= 0 or n % 32 for n in sizes):
             raise ValueError("invalid host DMA capture dimensions")
         for e in edges:
@@ -264,7 +301,8 @@ class HostDmaPool:
                 raise ValueError(
                     "grouped host DMA requires matching packed K/PE row widths"
                 )
-            e.transfer.enable_host_dma()
+            if not host_sources:
+                e.transfer.enable_host_dma()
         # Geometric capacities bound scratch across capture shapes. Groups
         # sharing a bucket consume one HBM arena, irrespective of model depth.
         capacity = 1 << (lanes - 1).bit_length()
@@ -298,21 +336,47 @@ class HostDmaPool:
             self.arenas[key] = (stage, words, arena)
         team = None if single_thread_pack else self.pack_team
         return HostDmaGroup(
-            self.arenas[key], edges, lanes, width, diagnostics, team, direct
+            self.arenas[key],
+            edges,
+            lanes,
+            width,
+            diagnostics,
+            team,
+            direct,
+            table if host_sources else None,
         )
 
 
 class HostDmaGroup:
-    def __init__(self, storage, edges, lanes, width, diagnostics, team, direct=False):
+    def __init__(
+        self,
+        storage,
+        edges,
+        lanes,
+        width,
+        diagnostics,
+        team,
+        direct=False,
+        source_table=None,
+    ):
         from lmcache_ascend import c_ops
 
         self.storage, self.lanes, self.width = storage, lanes, width
         self.direct = direct
-        self.handles = [e.transfer.host_dma_lanes.data_ptr() for e in edges]
+        self.handles = (
+            []
+            if source_table is not None
+            else [e.transfer.host_dma_lanes.data_ptr() for e in edges]
+        )
         args = (storage[2], lanes, width, len(edges), diagnostics)
         self.job = (
             c_ops.HostDmaJob(*args) if team is None else c_ops.HostDmaJob(*args, team)
         )
+        if source_table is not None:
+            self.job.set_source_table(
+                source_table.native,
+                [source_table.row_by_transfer[id(e.transfer)] for e in edges],
+            )
         if direct:
             self.job.set_destinations(
                 [e.destinations[0] for e in edges], [e.destinations[1] for e in edges]

@@ -250,6 +250,17 @@ PYBIND11_MODULE(c_ops, m) {
   using lmc::host_dma::Arena;
   using lmc::host_dma::Job;
   using lmc::host_dma::PackTeam;
+  using lmc::host_dma::SourceTable;
+  py::class_<SourceTable, std::shared_ptr<SourceTable>>(m, "HostDmaSourceTable")
+      .def(py::init<int, int>())
+      .def("publish", [](SourceTable &table, const torch::Tensor &values) {
+        TORCH_CHECK(values.device().is_cpu() && values.scalar_type() == at::kLong &&
+                    values.is_contiguous() && values.dim() == 2 &&
+                    values.size(0) == table.rows && values.size(1) == table.lanes,
+                    "invalid host DMA binding snapshot");
+        table.publish(reinterpret_cast<uintptr_t>(c10_npu::getCurrentNPUStream().stream()),
+                      values.data_ptr<int64_t>(), values.numel());
+      });
   py::class_<PackTeam, std::shared_ptr<PackTeam>>(m, "HostDmaPackTeam")
       .def(py::init<int, bool>(), py::arg("threads"), py::arg("size_adaptive") = true);
   py::class_<Arena, std::shared_ptr<Arena>>(m, "HostDmaArena")
@@ -305,6 +316,7 @@ PYBIND11_MODULE(c_ops, m) {
         j.begin(reinterpret_cast<uintptr_t>(c10_npu::getCurrentNPUStream().stream()),
                 ids, sizeof(int32_t), header, tables, 0, 0, true);
       })
+      .def("set_source_table", &Job::set_source_table)
       .def("wait_layer", [](Job &j, int layer) {
         j.wait(reinterpret_cast<uintptr_t>(c10_npu::getCurrentNPUStream().stream()), layer);
       })

@@ -10,6 +10,17 @@
 namespace lmc::host_dma {
 class Job;
 class PackTeam;
+// A binding is published on the root stream, before that replay forks. Jobs
+// read CPU descriptor addresses directly and retain a snapshot while packing.
+class SourceTable : public std::enable_shared_from_this<SourceTable> {
+public:
+  SourceTable(int rows, int lanes);
+  void publish(uintptr_t stream, const int64_t *values, size_t count);
+  const int rows, lanes;
+private:
+  friend class Job;
+  std::shared_ptr<const std::vector<uintptr_t>> current_;
+};
 class Arena {
 public:
   Arena(int lanes, int width, int layers, int k_bytes, int pe_bytes,
@@ -34,6 +45,7 @@ public:
              bool circular = false);
   void set_destinations(const std::vector<uintptr_t> &k, const std::vector<uintptr_t> &pe,
                         const std::vector<int64_t> &capacities, int k_bytes, int pe_bytes);
+  void set_source_table(std::shared_ptr<SourceTable> table, std::vector<int> rows);
   void wait(uintptr_t stream, int layer);
   std::vector<double> last_sample() const;
   std::vector<double> h2d_time_us() const;
@@ -46,6 +58,8 @@ private:
   void run();
   std::shared_ptr<Arena> arena;
   std::shared_ptr<PackTeam> pack_team;
+  std::shared_ptr<SourceTable> source_table;
+  std::vector<int> source_rows;
   int lanes, width, layers, index_bytes = 0, slot_bytes = 0;
   bool ring = false;
   uintptr_t ring_device_ids = 0;

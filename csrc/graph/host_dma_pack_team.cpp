@@ -8,7 +8,7 @@ PackTeam::PackTeam(int threads, bool size_adaptive) : size_adaptive_(size_adapti
   written_.resize(threads);
   helpers_.reserve(threads - 1);
   try {
-    for (int i = 1; i < threads; ++i) helpers_.emplace_back(&PackTeam::serve, this, i);
+    for (int i = 1; i < threads; ++i) helpers_.emplace_back(&PackTeam::serve, this);
   } catch (...) {
     stop();
     throw;
@@ -31,14 +31,16 @@ void PackTeam::copy_slice(const Work &w, int index) {
   written_[index] = pack_range(w.indices + begin, w.data + begin * (w.k_bytes + w.pe_bytes),
                                w.rows, begin, w.boundary(index + 1), w.tables, w.k_bytes, w.pe_bytes);
 }
-void PackTeam::serve(int index) {
+void PackTeam::serve() {
   uint64_t seen = 0;
   std::unique_lock<std::mutex> lock(mutex_);
   for (;;) {
-    start_.wait(lock, [&] { return stopping_ || generation_ != seen; });
+    start_.wait(lock, [&] {
+      return stopping_ || (seen != generation_ && current_ && next_slice_ < current_->threads);
+    });
     if (stopping_) return;
     seen = generation_;
-    if (index >= active_) continue;
+    const int index = next_slice_++;
     const Work *work = current_;
     lock.unlock();
     copy_slice(*work, index);
@@ -68,16 +70,20 @@ Packet PackTeam::pack(uint8_t *out, const std::vector<Row> &rows,
   {
     std::lock_guard<std::mutex> lock(mutex_);
     current_ = &work;
-    active_ = threads;
+    next_slice_ = 1;
     remaining_ = threads - 1;
     ++generation_;
+    // Keep the lock while notifying: one helper cannot consume two wakeups.
+    if (threads == static_cast<int>(written_.size())) {
+      start_.notify_all();
+    } else {
+      for (int i = 1; i < threads; ++i) start_.notify_one();
+    }
   }
-  start_.notify_all();
   copy_slice(work, 0);
   {
     std::unique_lock<std::mutex> lock(mutex_);
     done_.wait(lock, [&] { return remaining_ == 0; });
-    active_ = 0;
     current_ = nullptr;
   }
   // Valid misses are already in their final contiguous positions. A missing
