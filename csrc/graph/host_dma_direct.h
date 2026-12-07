@@ -14,12 +14,13 @@ inline bool select_ring_rows(std::vector<Row> &rows, std::vector<RingRange> &ran
                              const int32_t *ids, const int32_t *headers, int lanes, int width) {
   rows.clear();
   ranges.clear();
-  const int capacity = 2 * width;
   for (int lane = 0; lane < lanes; ++lane) {
     const auto *h = headers + lane * ring_header_stride;
     const int count = h[0], cursor = h[1];
+    const int capacity = h[5] ? h[5] : 2 * width;
     if (count == 0) continue;
-    if (count < 0 || count > width || cursor < 0 || cursor >= capacity || h[2] <= 0 || h[3] <= 0)
+    if (capacity < width || capacity > 32768 || count < 0 || count > width ||
+        cursor < 0 || cursor >= capacity || h[2] <= 0 || h[3] <= 0)
       return false;
     const int64_t base = int64_t(h[2]) * h[3];
     const int tail = std::min(count, capacity - cursor);

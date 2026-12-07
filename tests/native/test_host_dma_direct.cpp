@@ -73,8 +73,10 @@ void check(int pattern, bool holes, bool all_hit) {
   }
 }
 
-void check_ring() {
-  constexpr int lanes=16, width=4096, block=128, k=64, pe=32, cap=block+2*lanes*width;
+void check_ring(int capacity) {
+  constexpr int lanes=16, width=4096, block=128, k=64, pe=32;
+  const int stride = (capacity + block - 1) / block * block;
+  const int cap = block + lanes * stride;
   constexpr int history=8192;
   std::vector<uint8_t> source(history*(k+pe)), dstk(cap*k,0xa5), dstpe(cap*pe,0x5a);
   int64_t table[] = {history, history, (intptr_t)source.data(), (intptr_t)(source.data()+history*k)};
@@ -93,13 +95,14 @@ void check_ring() {
     for (int r=0; r<lanes; ++r) {
       int *h=&header[r*ring_header_stride];
       const int n = step%5 ? (r*97+step*11)%(width+1) : 0;
-      const int cursor = (r%2 ? 2*width-7 : step*57)%(2*width);
-      h[0]=n; h[1]=cursor; h[2]=1+r*2*width/block; h[3]=block;
-      expected_ranges += n ? 1+(cursor+n > 2*width) : 0;
+      const int cursor = (r%2 ? capacity-7 : step*57)%capacity;
+      h[0]=n; h[1]=cursor; h[2]=1+r*stride/block; h[3]=block;
+      h[5] = capacity == 2*width ? 0 : capacity;
+      expected_ranges += n ? 1+(cursor+n > capacity) : 0;
       transferred += n;
       for (int i=0; i<n; ++i) {
         const int token = ids[r*width+i] = (r+step+i*127)%history;
-        const int dst = block+r*2*width+(cursor+i)%(2*width);
+        const int dst = block+r*stride+(cursor+i)%capacity;
         std::fill_n(expected_k.data()+dst*k,k,(token*37)%251);
         std::fill_n(expected_pe.data()+dst*pe,pe,(token*41)%241);
       }
@@ -118,7 +121,7 @@ void check_ring() {
 }
 
 int main() {
-  check_ring();
+  for (int capacity : {4096, 4113, 6144, 8192, 10003, 32768}) check_ring(capacity);
   std::puts("PASS ring DMA range and byte parity: 16 lanes, width 4096, scattered source tokens, untouched slots");
   for (int pattern=0; pattern<3; ++pattern)
     for (bool holes : {false,true})
