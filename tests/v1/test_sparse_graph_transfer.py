@@ -2,9 +2,12 @@
 """CPU tests for graph source tables; native capture is tested separately."""
 
 import ast
+import ctypes
 import importlib.util
 import sys
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from threading import Barrier
 from types import ModuleType, SimpleNamespace
 from unittest.mock import Mock, call as mock_call
 
@@ -187,6 +190,141 @@ def test_host_dma_descriptor_keeps_real_cpu_pointer_and_physical_tail(
     assert torch.equal(module.source_descriptor(src, 0, 16, 1024, 128), desc)
     assert torch.equal(module.source_descriptor(src, 0, 16, 1024, 128), desc)
     src.host_dma_pointer_loader.assert_called_once()
+
+
+def test_host_dma_all_shared_layers_take_one_asynchronous_table_copy(
+    host_dma_module, monkeypatch
+):
+    # 19 indexers with three DMA consumers each, as in GLM-5.3.
+    layers = tuple(i for i in range(76) if i % 4)
+    entries = tuple(
+        (
+            i,
+            SimpleNamespace(
+                device=torch.device("cpu"),
+                chunk_size=16,
+                k_bytes=32 + 32 * (i % 2),
+                pe_bytes=32,
+            ),
+        )
+        for i in layers
+    )
+    pool = host_dma_module.HostDmaPool(1)
+    pool.register_sources(16, entries)
+    table = pool.source_tables[16]
+    starts = torch.arange(76 * 2, dtype=torch.int64).reshape(76, 2) * 4096 + 2**55
+    source = SimpleNamespace(
+        total_tokens=25,
+        chunk_token_counts=(16, 10),
+        host_dma_descriptors=None,
+        physical_chunk_token_counts=tuple((16, 10 + i % 7) for i in range(76)),
+        host_dma_pointer_loader=Mock(return_value=starts),
+    )
+    original_copy = torch.Tensor.copy_
+    submissions = []
+
+    def record(dst, src, *, non_blocking=False):
+        submissions.append(
+            (dst.data_ptr(), dst.numel() * dst.element_size(), non_blocking)
+        )
+        return original_copy(dst, src, non_blocking=non_blocking)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(torch.Tensor, "copy_", record)
+        # A scalar update would enqueue a kernel for every affected layer/lane.
+        patch.setattr(
+            torch.Tensor, "fill_", Mock(side_effect=AssertionError("per-layer fill"))
+        )
+        first = table.prepare_upload((None, source))
+        table.upload(first)
+        saved = first.numpy().copy()
+        table.upload(table.prepare_upload((source, None), (0, 1)))
+    assert submissions == [(table.device_rows.data_ptr(), 57 * 16 * 8, True)] * 2
+    assert (first.numpy() == saved).all()
+    source.host_dma_pointer_loader.assert_called_once()
+    for row, (layer, transfer) in enumerate(entries):
+        ptr, *rest = transfer.host_dma_lanes.tolist()
+        assert ptr == saved[row, 1] and not any(rest)
+        k0, k1 = starts[layer].tolist()
+        assert list((ctypes.c_int64 * 6).from_address(ptr)) == [
+            25,
+            16,
+            k0,
+            k0 + 16 * transfer.k_bytes,
+            k1,
+            k1 + (10 + layer % 7) * transfer.k_bytes,
+        ]
+
+    shorter = tuple(
+        (
+            i,
+            SimpleNamespace(
+                device=t.device,
+                chunk_size=t.chunk_size,
+                k_bytes=t.k_bytes,
+                pe_bytes=t.pe_bytes,
+            ),
+        )
+        for i, t in entries
+    )
+    pool.register_sources(2, shorter)
+    small = pool.source_tables[2]
+    small.upload(small.prepare_upload((source,)))
+    assert all(t.host_dma_lanes.data_ptr() % 64 == 0 for _, t in shorter)
+    assert all(t.host_dma_lanes.shape == (2,) for _, t in shorter)
+    # Different graph capacities share immutable CPU descriptors, not device tables.
+    assert small.device_rows.data_ptr() != table.device_rows.data_ptr()
+    assert small.device_rows[:, 0].tolist() == table.device_rows[:, 0].tolist()
+    with pytest.raises(ValueError, match="request capacity"):
+        small.prepare_upload((source, source, source))
+    with pytest.raises(ValueError, match="request capacity"):
+        small.prepare_upload((source,), (2,))
+    bad = SimpleNamespace(**vars(source))
+    bad.host_dma_descriptors = None
+    bad.physical_chunk_token_counts = tuple((16, 9) for _ in range(76))
+    with pytest.raises(ValueError, match="physical chunk extent"):
+        small.prepare_upload((bad,), (0,))
+    assert small.device_rows[:, 0].tolist() == table.device_rows[:, 0].tolist()
+    small.upload(small.prepare_upload(()))
+    assert not small.device_rows.any()
+    pool.clear()
+    assert not pool.source_tables and all(t.host_dma_lanes is None for _, t in entries)
+
+
+def test_concurrent_cold_binds_publish_the_same_live_cpu_descriptor(host_dma_module):
+    table_pool = host_dma_module.HostDmaPool(1)
+    for capacity in (2, 16):
+        transfer = SimpleNamespace(
+            device=torch.device("cpu"), chunk_size=16, k_bytes=32, pe_bytes=8
+        )
+        table_pool.register_sources(capacity, ((0, transfer),))
+    barrier = Barrier(2)
+
+    def load():
+        barrier.wait(timeout=10)
+        return torch.tensor([[1024]])
+
+    src = SimpleNamespace(
+        host_dma_descriptors=None,
+        host_dma_pointer_loader=load,
+        chunk_token_counts=(16,),
+        physical_chunk_token_counts=(),
+        total_tokens=16,
+    )
+    with ThreadPoolExecutor(2) as worker:
+        stages = list(
+            worker.map(
+                lambda table: table.prepare_upload((src,)),
+                table_pool.source_tables.values(),
+            )
+        )
+    first, second = (int(stage[0, 0]) for stage in stages)
+    assert first == second and list((ctypes.c_int64 * 4).from_address(first)) == [
+        16,
+        16,
+        1024,
+        1536,
+    ]
 
 
 def make_transfer(module, capacity=1):

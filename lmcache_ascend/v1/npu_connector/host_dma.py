@@ -2,73 +2,182 @@
 """CPU source tables, pinned packing arenas and final KV destinations for decode DMA."""
 
 import os
+from threading import Lock
 
+import numpy as np
 import torch
 
 
-def source_descriptor(source, layer_id, chunk_size, k_bytes, pe_bytes):
-    key = (layer_id, chunk_size, k_bytes, pe_bytes)
+_cache_init_lock = Lock()
+
+
+def _descriptor_cache(source):
     cache = source.host_dma_descriptors
     if cache is None:
-        cache = {}
-        object.__setattr__(source, "host_dma_descriptors", cache)
-    if key in cache:
-        return cache[key]
-    logical = source.chunk_token_counts
+        with _cache_init_lock:
+            cache = source.host_dma_descriptors
+            if cache is None:
+                cache = {}
+                object.__setattr__(source, "host_dma_descriptors", cache)
+    return cache
+
+
+def _descriptor_words(source, layer_ids, chunk_sizes, k_bytes, pe_bytes, cache):
+    """Build the native [total, chunk, K0, PE0, ...] ABI for all selected layers."""
+    logical = np.asarray(source.chunk_token_counts, dtype=np.int64)
     physical = source.physical_chunk_token_counts
-    lengths = physical[layer_id] if physical else logical
-    if (
-        len(lengths) != len(logical)
-        or any(
-            not 0 < val <= cap <= chunk_size
-            for val, cap in zip(logical, lengths, strict=True)
+    lengths = logical
+    if physical:
+        rows = [physical[i] for i in layer_ids]
+        # Compact page manifests commonly share the same immutable extent tuple.
+        lengths = np.asarray(
+            rows[0] if all(r is rows[0] for r in rows) else rows, dtype=np.int64
         )
-        or any(n != chunk_size for n in logical[:-1])
-        or not 0 < source.total_tokens <= sum(logical)
+    if (
+        not logical.size
+        or lengths.shape[-1] != logical.size
+        or not 0 < source.total_tokens <= logical.sum()
+        or (logical <= 0).any()
+        or (logical[:-1] != chunk_sizes).any()
+        or (logical > lengths).any()
+        or (lengths > chunk_sizes).any()
     ):
         raise ValueError("invalid host DMA logical or physical chunk extent")
-    layer = source.layers[layer_id]
+    words = np.empty((len(layer_ids), 2 + 2 * logical.size), dtype=np.int64)
+    words[:, 0], words[:, 1] = source.total_tokens, chunk_sizes[:, 0]
+    starts = words[:, 2::2]
     if source.host_dma_pointer_loader is not None:
         if "compact_rows" not in cache:
-            cache["compact_rows"] = source.host_dma_pointer_loader()
-        starts = cache["compact_rows"][layer_id]
+            cache.setdefault("compact_rows", source.host_dma_pointer_loader())
+        pages = cache["compact_rows"]
         if (
-            starts.device.type != "cpu"
-            or starts.dtype != torch.int64
-            or starts.shape != (len(logical),)
+            pages.device.type != "cpu"
+            or pages.dtype != torch.int64
+            or pages.ndim != 2
+            or pages.shape[1] != logical.size
         ):
             raise ValueError("invalid compact host pointer row")
+        starts[:] = pages.numpy()[layer_ids, :]
     else:
-        pointers = []
-        chunks = layer.tensors or layer.memory_objs
-        if len(chunks) != len(lengths):
-            raise ValueError(
-                "host DMA requires CPU chunk owners or compact manifest addresses"
+        extents = np.broadcast_to(lengths, starts.shape)
+        for row, layer_id in enumerate(layer_ids):
+            layer = source.layers[layer_id]
+            chunks = layer.tensors or layer.memory_objs
+            if len(chunks) != logical.size:
+                raise ValueError(
+                    "host DMA requires CPU chunk owners or compact manifest addresses"
+                )
+            row_bytes = int(k_bytes[row, 0] + pe_bytes[row, 0])
+            for col, obj in enumerate(chunks):
+                if isinstance(obj, torch.Tensor):
+                    if obj.device.type != "cpu" or not obj.is_contiguous():
+                        raise ValueError("expected contiguous CPU KV chunk")
+                    ptr, size = obj.data_ptr(), obj.numel() * obj.element_size()
+                elif hasattr(obj, "layer_data_ptr"):
+                    ptr, size = (
+                        obj.layer_data_ptr(layer_id),
+                        obj.layer_size_bytes(layer_id),
+                    )
+                else:
+                    addr = obj.data_ptr
+                    ptr, size = addr() if callable(addr) else addr, obj.get_size()
+                if not ptr or size < int(extents[row, col]) * row_bytes:
+                    raise ValueError(
+                        "host KV packet is shorter than its physical extent"
+                    )
+                starts[row, col] = ptr
+    pe = words[:, 3::2]
+    np.multiply(lengths, k_bytes, out=pe)
+    np.add(starts, pe, out=pe)
+    return words
+
+
+def source_descriptor(source, layer_id, chunk_size, k_bytes, pe_bytes):
+    # Standalone per-layer transfers retain their original tensor interface.
+    key = (layer_id, chunk_size, k_bytes, pe_bytes)
+    cache = _descriptor_cache(source)
+    if key not in cache:
+        geometry = np.asarray([[chunk_size, k_bytes, pe_bytes]], dtype=np.int64)
+        words = _descriptor_words(
+            source,
+            (layer_id,),
+            geometry[:, :1],
+            geometry[:, 1:2],
+            geometry[:, 2:],
+            cache,
+        )
+        cache.setdefault(key, torch.from_numpy(words[0]))
+    return cache[key]
+
+
+class HostDmaSourceTable:
+    """Fixed device rows captured by HostDmaJob, updated in one submission."""
+
+    def __init__(self, capacity, entries):
+        self.capacity = capacity
+        self.entries = entries
+        self.layer_ids = tuple(i for i, _ in entries)
+        layout = tuple((i, t.chunk_size, t.k_bytes, t.pe_bytes) for i, t in entries)
+        self.cache_key = ("host_dma_source_rows", layout)
+        geometry = np.asarray(layout, dtype=np.int64)
+        self.chunk_sizes = geometry[:, 1:2]
+        self.k_bytes = geometry[:, 2:3]
+        self.pe_bytes = geometry[:, 3:4]
+        self.row_offsets = np.arange(len(entries), dtype=np.int64)
+        # Match the native metadata D2H buffer's 64-byte row alignment, even
+        # when a graph captures fewer than eight request lanes.
+        stride = (capacity + 7) // 8 * 8
+        self.device_rows = torch.zeros(
+            (len(entries), stride), dtype=torch.int64, device=entries[0][1].device
+        )
+        for row, (_, transfer) in zip(self.device_rows.unbind(), entries, strict=True):
+            transfer.host_dma_lanes = row[:capacity]
+        self.last_upload = None
+
+    def _addresses(self, source):
+        cache = _descriptor_cache(source)
+        result = cache.get(self.cache_key)
+        if result is None:
+            words = _descriptor_words(
+                source,
+                self.layer_ids,
+                self.chunk_sizes,
+                self.k_bytes,
+                self.pe_bytes,
+                cache,
             )
-        for obj, cap in zip(chunks, lengths, strict=True):
-            if isinstance(obj, torch.Tensor):
-                if obj.device.type != "cpu" or not obj.is_contiguous():
-                    raise ValueError("expected contiguous CPU KV chunk")
-                ptr, size = obj.data_ptr(), obj.numel() * obj.element_size()
-            elif hasattr(obj, "layer_data_ptr"):
-                ptr, size = obj.layer_data_ptr(layer_id), obj.layer_size_bytes(layer_id)
-            else:
-                addr = obj.data_ptr
-                ptr, size = addr() if callable(addr) else addr, obj.get_size()
-            if not ptr or size < cap * (k_bytes + pe_bytes):
-                raise ValueError("host KV packet is shorter than its physical extent")
-            pointers.append(ptr)
-        starts = torch.tensor(pointers, dtype=torch.int64, device="cpu")
-    # The graph downloads the address of this small immutable CPU table. The
-    # existing root completion lease keeps both the table and all KV pages live.
-    table = torch.empty(2 + 2 * len(lengths), dtype=torch.int64, device="cpu")
-    table[0], table[1] = source.total_tokens, chunk_size
-    table[2::2] = starts
-    table[3::2] = (
-        starts + torch.tensor(lengths, dtype=torch.int64, device="cpu") * k_bytes
-    )
-    cache[key] = table
-    return table
+            addresses = words.ctypes.data + self.row_offsets * words.strides[0]
+            # The graph lease retains the descriptors and their original KV pages.
+            result = cache.setdefault(self.cache_key, (words, addresses))
+        return result[1]
+
+    def prepare_upload(self, sources, lanes=None):
+        # Do not refill an in-flight H2D source. The root retains this snapshot
+        # through its existing completion event, including failed partial binds.
+        if len(sources) > self.capacity:
+            raise ValueError("host DMA sources exceed the captured request capacity")
+        stage = torch.empty(
+            self.device_rows.shape,
+            dtype=torch.int64,
+            device="cpu",
+            pin_memory=self.device_rows.device.type != "cpu",
+        )
+        rows = stage.numpy()
+        if lanes is None or self.last_upload is None:
+            rows.fill(0)
+            lanes = range(len(sources))
+        else:
+            np.copyto(rows, self.last_upload.numpy())
+        for lane in lanes:
+            if not 0 <= lane < self.capacity:
+                raise ValueError("host DMA lane exceeds the captured request capacity")
+            source = sources[lane] if lane < len(sources) else None
+            rows[:, lane] = 0 if source is None else self._addresses(source)
+        return stage
+
+    def upload(self, stage):
+        self.device_rows.copy_(stage, non_blocking=True)
+        self.last_upload = stage
 
 
 class HostDmaPool:
@@ -90,12 +199,29 @@ class HostDmaPool:
         )
         self.pack_team = None
         self.arenas = {}
+        self.source_tables = {}
         self.stream = None
 
     def clear(self):
         self.arenas.clear()
+        for table in self.source_tables.values():
+            for _, transfer in table.entries:
+                transfer.host_dma_lanes = None
+        self.source_tables.clear()
         self.stream = None
         self.pack_team = None
+
+    def register_sources(self, capacity, entries):
+        table = self.source_tables.get(capacity)
+        if table is None:
+            self.source_tables[capacity] = HostDmaSourceTable(capacity, entries)
+        elif len(table.entries) != len(entries) or any(
+            old_layer != layer or old is not transfer
+            for (old_layer, old), (layer, transfer) in zip(
+                table.entries, entries, strict=True
+            )
+        ):
+            raise RuntimeError("host DMA source rows changed after graph capture")
 
     def group(
         self, edges, width, *, diagnostics=False, single_thread_pack=False, direct=False

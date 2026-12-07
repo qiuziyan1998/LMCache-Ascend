@@ -195,6 +195,7 @@ class SparseGraphTransfer:
         layer_id: int,
         *,
         lanes: tuple[int, ...] | None = None,
+        bind_host_dma: bool = True,
     ) -> None:
         """Bind ordered request lanes; None and padded lanes cannot transfer KV."""
         if len(sources) > self.request_capacity:
@@ -208,13 +209,14 @@ class SparseGraphTransfer:
         ):
             raise ValueError("Invalid or duplicate graph source lane")
         selected = range(len(sources)) if lanes is None else lanes
+        host_lanes = self.host_dma_lanes if bind_host_dma else None
         host_tables = {}
         # Validate all affected lanes before overwriting this layer's state.
         for lane in selected:
             source = sources[lane] if lane < len(sources) else None
             if source is not None:
                 self._validate_source(source, layer_id)
-                if self.host_dma_lanes is not None:
+                if host_lanes is not None:
                     from lmcache_ascend.v1.npu_connector.host_dma import (
                         source_descriptor,
                     )
@@ -225,13 +227,13 @@ class SparseGraphTransfer:
         if lanes is None:
             self.ptrs.zero_()
             self.valid_tokens.zero_()
-            if self.host_dma_lanes is not None:
-                self.host_dma_lanes.zero_()
+            if host_lanes is not None:
+                host_lanes.zero_()
         for lane in selected:
             source = sources[lane] if lane < len(sources) else None
-            if self.host_dma_lanes is not None:
+            if host_lanes is not None:
                 table = host_tables.get(lane)
-                self.host_dma_lanes[lane].fill_(
+                host_lanes[lane].fill_(
                     table.data_ptr() if table is not None else 0
                 )
             if source is None:

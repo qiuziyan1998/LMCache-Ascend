@@ -213,7 +213,15 @@ def test_one_capture_replays_live_topk_and_growing_cpu_history(
             edge = SimpleNamespace(
                 transfer=transfer, destinations=caches, max_aiv_cores=20, stream=side
             )
-            dma = HostDmaPool().group((edge,), 4)
+            pool = HostDmaPool()
+            pool.register_sources(request_capacity, ((0, transfer),))
+            dma = pool.group((edge,), 4)
+
+        def bind(sources, lanes=None):
+            if host_dma and lanes != ():
+                table = pool.source_tables[request_capacity]
+                table.upload(table.prepare_upload(sources, lanes))
+            transfer.bind_batch(sources, 0, lanes=lanes, bind_host_dma=not host_dma)
 
         def load(selected):
             if host_dma:
@@ -278,7 +286,7 @@ def test_one_capture_replays_live_topk_and_growing_cpu_history(
                     if old is not new
                 )
                 lanes = transfer.plan_bind_update(sources, changed)
-            transfer.bind_batch(sources, 0, lanes=lanes)
+            bind(sources, lanes)
             previous = tuple(sources)
             scores.fill_(-1000)
             for lane, (_, tokens, _) in enumerate(lane_cases):
@@ -316,7 +324,7 @@ def test_one_capture_replays_live_topk_and_growing_cpu_history(
         # Direct native execution also checks negative/huge selections and both
         # negative/too-large destination slots without accessing invalid memory.
         count_storage[:, 0].fill_(4)
-        transfer.bind_batch([cases[3][0]] * request_capacity, 0)
+        bind([cases[3][0]] * request_capacity)
         invalid = torch.tensor(
             [[0, 12, 13, -1]] * request_capacity, dtype=selected_dtype, device=device
         )
@@ -364,7 +372,7 @@ def test_one_capture_replays_live_topk_and_growing_cpu_history(
             if clear_source:
                 transfer.clear_source()
             else:
-                transfer.bind_batch([cases[0][0]] * request_capacity, 0)
+                bind([cases[0][0]] * request_capacity)
                 counts.zero_()
             for cache in caches:
                 cache.fill_(-7)
