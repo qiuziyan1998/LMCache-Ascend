@@ -7,6 +7,7 @@
 #include "../../csrc/graph/host_dma.h"
 #include "../../csrc/graph/host_dma_direct.h"
 #include "../../csrc/graph/host_dma_pack_team.h"
+#include "../../csrc/graph/host_dma_pack_trace.h"
 #include <acl/acl_rt.h>
 #include <array>
 #include <atomic>
@@ -16,6 +17,8 @@
 #include <cstdlib>
 #include <deque>
 #include <functional>
+#include <filesystem>
+#include <fstream>
 #include <future>
 #include <thread>
 
@@ -322,13 +325,16 @@ void ring_replays() {
   id_graph_stream = nullptr;
 }
 
-static void serving_width_id_download(bool diagnostics) {
+static void serving_width_id_download(bool diagnostics,
+    std::shared_ptr<lmc::host_dma::PackTraceFile> trace = nullptr,
+    std::shared_ptr<lmc::host_dma::PackTeam> team = nullptr) {
   using namespace lmc::host_dma;
   constexpr int lanes = 16, width = 4096, block = 128, bytes = 64, slots = (lanes + 1) * block;
   Stream side;
   uint64_t ready = 0;
   auto arena = std::make_shared<Arena>(lanes, width, 1, bytes, bytes, 0, (uintptr_t)&ready);
-  Job job(arena, lanes, width, 1, diagnostics);
+  Job job(arena, lanes, width, 1, diagnostics, team);
+  if (trace) job.set_pack_trace(trace, {53});
   alignas(64) static uint8_t k[slots][bytes], pe[slots][bytes];
   uint8_t host_k[8][bytes], host_pe[8][bytes];
   for (int i = 0; i < 8; ++i) {
@@ -370,6 +376,35 @@ static void serving_width_id_download(bool diagnostics) {
   id_graph_stream = nullptr;
   std::printf("PASS 16x4096 ring (diagnostics=%d): 0/1/128/0 misses, one 262144-byte ID D2H per replay\n",
               diagnostics);
+}
+
+static void check_pack_trace() {
+  using namespace lmc::host_dma;
+  const auto path = std::filesystem::temp_directory_path() / ("sfa-pack-" + std::to_string(pack_wall_ns()));
+  for (int count : {1, 4}) {
+    serving_width_id_download(false, std::make_shared<PackTraceFile>(path.string()),
+                              count == 1 ? nullptr : std::make_shared<PackTeam>(count, false));
+    std::ifstream input(path, std::ios::binary);
+    for (int rows : {1, 128}) {
+      PackTraceHeader h;
+      assert(input.read(reinterpret_cast<char *>(&h), sizeof(h)));
+      assert(h.magic == 0x53465031 && h.layer == 53 && h.rows == rows && h.bytes == rows * 128);
+      assert(h.workers == std::min(rows, count) && h.api_end_epoch >= h.api_begin_epoch);
+      assert(h.notified > 0 && h.notified <= h.running && h.running <= h.layer_begin);
+      assert(h.layer_begin <= h.pack_begin && h.pack_begin <= h.locked && h.locked <= h.released);
+      for (int i = 0; i < h.workers; ++i) {
+        PackSliceTimes s;
+        assert(input.read(reinterpret_cast<char *>(&s), sizeof(s)));
+        assert(h.released <= s.begin && s.begin <= s.end && s.end <= h.packed && h.packed <= h.submit);
+#ifdef __linux__
+        assert(s.cpu_ns >= 0 && s.tid > 0);
+#endif
+      }
+    }
+    assert(input.peek() == EOF);  // The two zero-miss replays kept their one-write fast path.
+  }
+  std::filesystem::remove(path);
+  std::puts("PASS host pack CPU trace: scalar and parallel, per-slice clocks, unchanged ring output");
 }
 
 // Queue every binding and replay before allowing either FIFO to execute. The
@@ -440,6 +475,7 @@ static void queued_host_bindings() {
 }
 
 int main() {
+  check_pack_trace();
   replays<int32_t>(); replays<int64_t>();
   replays<int32_t, 1536, 12>(); replays<int64_t, 1536, 12>();
   replays<int32_t, 5, 32, true>();

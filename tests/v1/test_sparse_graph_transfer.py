@@ -110,6 +110,33 @@ def test_host_dma_pool_shares_helpers_and_obeys_rank_affinity(
         host_dma_module.HostDmaPool(0)
 
 
+@pytest.mark.parametrize("ring,rank,enabled", [(True, 0, True), (True, 1, True), (True, 2, False), (False, 1, False)])
+def test_host_pack_trace_is_rank_local_and_keeps_graph_diagnostics_off(
+    host_dma_module, monkeypatch, tmp_path, ring, rank, enabled
+):
+    native = Mock()
+    monkeypatch.setitem(sys.modules, "lmcache_ascend", SimpleNamespace(c_ops=native))
+    monkeypatch.setitem(sys.modules, "vllm.distributed", SimpleNamespace(get_tensor_model_parallel_rank=lambda: rank))
+    monkeypatch.setattr(torch.distributed, "is_initialized", lambda: True)
+    monkeypatch.setenv("LMCACHE_ASCEND_SFA_HOST_PACK_TRACE_DIR", str(tmp_path))
+    pool = host_dma_module.HostDmaPool(1, ring=ring)
+    edge = SimpleNamespace(
+        stream=object(), transfer=Mock(request_capacity=2, host_dma_lanes=torch.zeros(2)),
+        destinations=tuple(torch.empty(3, 8, 1, d) for d in (512, 64)),
+    )
+    if ring:
+        pool.source_tables[2] = SimpleNamespace(native=Mock(), layer_ids=(53,), row_by_transfer={id(edge.transfer): 0})
+    group = pool.group([edge], 8, direct=True)
+    assert native.HostDmaJob.call_args.args[4] is False
+    if enabled:
+        name = Path(native.HostDmaPackTrace.call_args.args[0])
+        assert name.parent == tmp_path and name.name.startswith(f"sfa-pack-tp{rank}-")
+        group.job.set_pack_trace.assert_called_once_with(native.HostDmaPackTrace.return_value, [53])
+    else:
+        native.HostDmaPackTrace.assert_not_called()
+        group.job.set_pack_trace.assert_not_called()
+
+
 def test_direct_scratch_downloads_slots_and_joins_without_a_scatter(
     host_dma_module, monkeypatch
 ):

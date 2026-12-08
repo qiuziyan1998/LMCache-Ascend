@@ -2,6 +2,7 @@
 #include "host_dma.h"
 #if LMC_HAS_SFA_HOST_DMA
 #include "host_dma_pack_team.h"
+#include "host_dma_pack_trace.h"
 #include "host_dma_direct.h"
 #include <acl/acl_rt.h>
 #include <atomic>
@@ -9,6 +10,7 @@
 #include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <future>
 #include <mutex>
 #include <stdexcept>
@@ -22,8 +24,11 @@ void check(aclError rc, const char *operation) {
     throw std::runtime_error(std::string("SFA host DMA ") + operation + " rc=" + std::to_string(rc));
 }
 int64_t now_ns() {
+  return pack_wall_ns();
+}
+int64_t epoch_ns() {
   return std::chrono::duration_cast<std::chrono::nanoseconds>(
-      std::chrono::steady_clock::now().time_since_epoch()).count();
+      std::chrono::system_clock::now().time_since_epoch()).count();
 }
 struct Pinned {
   void *ptr = nullptr;
@@ -102,6 +107,37 @@ struct Job::Timing {
   std::vector<Timer> begin, end;
 };
 
+PackTraceFile::PackTraceFile(const std::string &path) : file_(std::fopen(path.c_str(), "wb")) {
+  if (!file_) throw std::runtime_error("failed to open host pack trace: " + path);
+  std::setvbuf(file_, nullptr, _IONBF, 0);  // A live reader can see each completed group.
+}
+PackTraceFile::~PackTraceFile() { if (file_) std::fclose(file_); }
+void PackTraceFile::append(const void *data, size_t size) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  if (file_ && std::fwrite(data, 1, size, file_) != size) {
+    std::perror("SFA host pack trace write");
+    std::fclose(file_);
+    file_ = nullptr;
+  }
+}
+
+struct Job::PackTrace {
+  std::shared_ptr<PackTraceFile> file;
+  std::vector<PackSample> samples;
+  std::vector<uint8_t> buffer;
+  void flush() {
+    auto *next = buffer.data();
+    for (const auto &sample : samples) {
+      const auto bytes = size_t(sample.header.workers) * sizeof(PackSliceTimes);
+      std::memcpy(next, &sample.header, sizeof(sample.header));
+      next += sizeof(sample.header);
+      std::memcpy(next, sample.slices.data(), bytes);
+      next += bytes;
+    }
+    file->append(buffer.data(), next - buffer.data());
+  }
+};
+
 struct Arena::Impl {
   int max_lanes, max_width, max_layers, k_bytes, pe_bytes;
   void *stage, *ready_word;
@@ -120,6 +156,7 @@ struct Arena::Impl {
   std::mutex mutex;
   std::condition_variable wake;
   Job *pending = nullptr;
+  int64_t pending_notified_ns = 0;
   Job *active = nullptr;
   bool stopped = false;
 
@@ -160,14 +197,16 @@ struct Arena::Impl {
           if (rc != ACL_SUCCESS) return;
           for (;;) {
             Job *job;
+            int64_t notified_ns;
             {
               std::unique_lock<std::mutex> lock(mutex);
               wake.wait(lock, [this] { return pending || stopped; });
               if (!pending) return;
               active = job = pending;
+              notified_ns = pending_notified_ns;
               pending = nullptr;
             }
-            job->run();
+            job->run(notified_ns);
             { std::lock_guard<std::mutex> lock(mutex); active = nullptr; }
             wake.notify_all();
           }
@@ -239,6 +278,22 @@ void Job::set_source_table(std::shared_ptr<SourceTable> table, std::vector<int> 
   source_rows = std::move(rows);
 }
 
+void Job::set_pack_trace(std::shared_ptr<PackTraceFile> file, const std::vector<int> &layer_ids) {
+  if (index_bytes || pack_trace || !file || int(layer_ids.size()) != layers)
+    throw std::invalid_argument("invalid host pack trace binding");
+  // Keep the same scalar copy when a rank has just one available CPU.
+  if (!pack_team) pack_team = std::make_shared<PackTeam>(1);
+  auto trace = std::make_unique<PackTrace>();
+  trace->file = std::move(file);
+  trace->samples.resize(layers);
+  for (int i = 0; i < layers; ++i) {
+    trace->samples[i].header.layer = layer_ids[i];
+    trace->samples[i].slices.resize(pack_team->capacity());
+  }
+  trace->buffer.resize(layers * (sizeof(PackTraceHeader) + pack_team->capacity() * sizeof(PackSliceTimes)));
+  pack_trace = std::move(trace);
+}
+
 Job::~Job() {
   auto &s = *arena->impl;
   std::unique_lock<std::mutex> lock(s.mutex);
@@ -250,7 +305,7 @@ void Job::notify(void *cookie) {
   {
     std::lock_guard<std::mutex> lock(s.mutex);
     if (s.pending || s.stopped) std::terminate();
-    if (j.diagnostics) j.notified_ns = now_ns();
+    if (j.diagnostics || j.pack_trace) s.pending_notified_ns = now_ns();
     s.pending = &j;
   }
   s.wake.notify_all();
@@ -288,11 +343,11 @@ void Job::begin(uintptr_t stream, uintptr_t selected, int bytes, uintptr_t count
   for (size_t i = 0; i < tables.size(); ++i) download(s.table(i), tables[i], size_t(lanes) * sizeof(uintptr_t));
   check(aclrtLaunchHostFunc(st, &Job::notify, this), "capture plan notification");
 }
-void Job::run() {
+void Job::run(int64_t notified_ns) {
   auto &s = *arena->impl;
   std::unique_lock<std::mutex> diagnostic_lock(sample_mutex, std::defer_lock);
   if (diagnostics) diagnostic_lock.lock();
-  const int64_t start = diagnostics ? now_ns() : 0;
+  const int64_t start = diagnostics || pack_trace ? now_ns() : 0;
   auto counts = static_cast<const int32_t *>(s.counts.ptr);
   if (ring) {
     if (!select_ring_rows(s.rows, s.ring_ranges, static_cast<const int32_t *>(s.ids.ptr), counts, lanes, width))
@@ -318,22 +373,32 @@ void Job::run() {
   }
   const auto snapshot = source_table
       ? std::atomic_load_explicit(&source_table->current_, std::memory_order_acquire) : nullptr;
+  int64_t layer_begin = start;
   for (int i = 0; i < layers; ++i) {
     auto data = static_cast<uint8_t *>(s.packets[i].ptr);
     const auto *tables = snapshot ? snapshot->data() + size_t(source_rows[i]) * source_table->lanes
                                   : static_cast<const uintptr_t *>(s.table(i));
     Packet packet{};
+    auto *trace = pack_trace ? &pack_trace->samples[i] : nullptr;
+    if (trace) {
+      trace->header.notified = notified_ns;
+      trace->header.running = start;
+      trace->header.layer_begin = layer_begin;
+      trace->header.pack_begin = now_ns();
+    }
     if (s.stage) {
-      packet = pack_team ? pack_team->pack(data, s.rows, tables, s.k_bytes, s.pe_bytes)
+      packet = pack_team ? pack_team->pack(data, s.rows, tables, s.k_bytes, s.pe_bytes, nullptr, 0, trace)
                          : pack(data, s.rows, tables, s.k_bytes, s.pe_bytes);
+      if (trace) trace->header.packed = now_ns();
     } else {
       if (pack_team) {
-        packet = pack_team->pack(data, s.rows, tables, s.k_bytes, s.pe_bytes, s.valid.data(), slot_counts[i]);
+        packet = pack_team->pack(data, s.rows, tables, s.k_bytes, s.pe_bytes, s.valid.data(), slot_counts[i], trace);
       } else {
         const int n = pack_planes_range(data, data + s.rows.size()*s.k_bytes, s.valid.data(), s.rows, 0,
                                         s.rows.size(), tables, s.k_bytes, s.pe_bytes, slot_counts[i]);
         packet = {size_t(n) * (s.k_bytes + s.pe_bytes), n, 1};
       }
+      if (trace) trace->header.packed = now_ns();
       auto &batch = s.batches[i];
       if (ring) {
         if (size_t(packet.rows) != s.rows.size())
@@ -349,6 +414,13 @@ void Job::run() {
     if (timing) check(aclrtRecordEvent(timing->begin[i].event, s.dma), "time H2D begin");
     const int64_t submit = diagnostics ? now_ns() : 0;
     size_t calls = packet.rows ? 1 : 0;
+    if (trace) {
+      trace->header.rows = packet.rows;
+      trace->header.bytes = packet.bytes;
+      trace->header.workers = packet.threads;
+      trace->header.submit = now_ns();
+      trace->header.api_begin_epoch = epoch_ns();
+    }
     if (!s.stage) {
       calls = submit_direct(s.batches[i], s.dma, s.device, s.batch_supported);
     } else if (packet.rows) {
@@ -358,6 +430,7 @@ void Job::run() {
       // A zero row count also invalidates any header left by the preceding replay.
       check(aclrtValueWrite(static_cast<uint8_t *>(s.stage) + i * s.stage_size, 0, 0, s.dma), "publish empty packet");
     }
+    if (trace) trace->header.api_end_epoch = epoch_ns();
     if (diagnostics) {
       const auto p = 2 + 4 * i;
       sample[p] = (packed - before_pack) / 1000.;
@@ -370,8 +443,11 @@ void Job::run() {
     }
     if (timing) check(aclrtRecordEvent(timing->end[i].event, s.dma), "time H2D end");
     check(aclrtValueWrite(s.ready_word, i + 1, 0, s.dma), "publish layer");
+    if (trace) layer_begin = now_ns();
     if (diagnostics) before_pack = now_ns();
   }
+  // One host-file write after the whole group has submitted its ready signals.
+  if (pack_trace) pack_trace->flush();
 }
 void Job::wait(uintptr_t stream, int layer) {
   if (layer < 0 || layer >= layers) throw std::invalid_argument("invalid host DMA layer");

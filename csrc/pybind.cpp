@@ -9,6 +9,7 @@
 #include "graph/host_dma.h"
 #if LMC_HAS_SFA_HOST_DMA
 #include "graph/host_dma_pack_team.h"
+#include "graph/host_dma_pack_trace.h"
 #endif
 #include "graph/sparse_graph_kernel.h"
 #include "pos_kernels.h"
@@ -250,6 +251,7 @@ PYBIND11_MODULE(c_ops, m) {
   using lmc::host_dma::Arena;
   using lmc::host_dma::Job;
   using lmc::host_dma::PackTeam;
+  using lmc::host_dma::PackTraceFile;
   using lmc::host_dma::SourceTable;
   py::class_<SourceTable, std::shared_ptr<SourceTable>>(m, "HostDmaSourceTable")
       .def(py::init<int, int>())
@@ -263,6 +265,8 @@ PYBIND11_MODULE(c_ops, m) {
       });
   py::class_<PackTeam, std::shared_ptr<PackTeam>>(m, "HostDmaPackTeam")
       .def(py::init<int, bool>(), py::arg("threads"), py::arg("size_adaptive") = true);
+  py::class_<PackTraceFile, std::shared_ptr<PackTraceFile>>(m, "HostDmaPackTrace")
+      .def(py::init<const std::string &>());
   py::class_<Arena, std::shared_ptr<Arena>>(m, "HostDmaArena")
       .def(py::init([](int n, int w, int l, int k, int pe, torch::Tensor stage, torch::Tensor words) {
         const int64_t rows = int64_t(n) * w;
@@ -317,6 +321,7 @@ PYBIND11_MODULE(c_ops, m) {
                 ids, sizeof(int32_t), header, tables, 0, 0, true);
       })
       .def("set_source_table", &Job::set_source_table)
+      .def("set_pack_trace", &Job::set_pack_trace)
       .def("wait_layer", [](Job &j, int layer) {
         j.wait(reinterpret_cast<uintptr_t>(c10_npu::getCurrentNPUStream().stream()), layer);
       })

@@ -6,6 +6,7 @@
 #include <thread>
 
 namespace lmc::host_dma {
+struct PackSample;
 // Shared by every graph/arena on the rank. The DMA submission thread also
 // packs one range. Helpers never call ACL and sleep between payloads.
 class PackTeam {
@@ -16,7 +17,8 @@ public:
   PackTeam &operator=(const PackTeam &) = delete;
   Packet pack(uint8_t *out, const std::vector<Row> &rows,
               const uintptr_t *tables, int k_bytes, int pe_bytes,
-              uint8_t *valid = nullptr, int64_t slot_count = 0);
+              uint8_t *valid = nullptr, int64_t slot_count = 0, PackSample *sample = nullptr);
+  size_t capacity() const { return written_.size(); }
 private:
   struct Work {
     uint8_t *data;
@@ -26,6 +28,7 @@ private:
     int k_bytes, pe_bytes, threads;
     uint8_t *valid;
     int64_t slot_count;
+    PackSample *sample;
     size_t boundary(int slice) const { return rows.size() * slice / threads; }
   };
   void stop();

@@ -3,6 +3,7 @@
 
 import os
 from threading import Lock
+import time
 
 import numpy as np
 import torch
@@ -233,6 +234,22 @@ class HostDmaPool:
             and os.getenv("VLLM_ASCEND_SFA_PREFETCH_TYPE") not in ("2", "3")
         )
         self.pack_team = None
+        self.pack_trace = None
+        # Opt-in CPU-only timing for the two TP workers under comparison.
+        if ring and (directory := os.getenv("LMCACHE_ASCEND_SFA_HOST_PACK_TRACE_DIR")):
+            from lmcache_ascend import c_ops
+
+            rank = 0
+            if torch.distributed.is_initialized():
+                from vllm.distributed import get_tensor_model_parallel_rank
+
+                rank = get_tensor_model_parallel_rank()
+            if rank in (0, 1):
+                if not hasattr(c_ops, "HostDmaPackTrace"):
+                    raise RuntimeError("Rebuild LMCache-Ascend to trace native CPU packing")
+                os.makedirs(directory, exist_ok=True)
+                filename = f"sfa-pack-tp{rank}-{os.getpid()}-{time.time_ns()}.bin"
+                self.pack_trace = c_ops.HostDmaPackTrace(os.path.join(directory, filename))
         self.arenas = {}
         self.source_tables = {}
         self._ring_source_table = None
@@ -354,7 +371,7 @@ class HostDmaPool:
             )
             self.arenas[key] = (stage, words, arena)
         team = None if single_thread_pack else self.pack_team
-        return HostDmaGroup(
+        group = HostDmaGroup(
             self.arenas[key],
             edges,
             lanes,
@@ -364,6 +381,14 @@ class HostDmaPool:
             direct,
             table if host_sources else None,
         )
+        if self.pack_trace is not None:
+            layer_ids = (
+                [table.layer_ids[table.row_by_transfer[id(e.transfer)]] for e in edges]
+                if host_sources
+                else [-1] * len(edges)
+            )
+            group.job.set_pack_trace(self.pack_trace, layer_ids)
+        return group
 
 
 class HostDmaGroup:
