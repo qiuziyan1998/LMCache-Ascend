@@ -79,10 +79,13 @@ from lmcache.v1.indexer_c8 import IndexerC8Layout
         "dtype",
     ],
 )
-def test_tp_independent_requires_local_replicated_split_pages(
+@pytest.mark.parametrize("cpu_destination", [False, True])
+def test_tp_independent_requires_qualified_split_pages(
     override: str | None,
+    cpu_destination: bool,
 ) -> None:
     config = SimpleNamespace(
+        pd_role="receiver",
         use_layerwise=True,
         dsa_two_groups=True,
         enable_sparse_attention=True,
@@ -96,12 +99,14 @@ def test_tp_independent_requires_local_replicated_split_pages(
         ),
     )
     metadata = SimpleNamespace(
-        mla_cache_tp_replicated=True,
+        mla_cache_tp_replicated=not cpu_destination,
+        mla_cache_cpu_source_tp_shared=cpu_destination,
         use_mla=True,
         get_dtypes=lambda: [torch.bfloat16, torch.bfloat16],
     )
     if override == "topology":
         del metadata.mla_cache_tp_replicated
+        del metadata.mla_cache_cpu_source_tp_shared
     elif override == "mla":
         metadata.use_mla = False
     elif override == "groups":
@@ -116,7 +121,14 @@ def test_tp_independent_requires_local_replicated_split_pages(
         config.extra_config["mooncake_page_first_multi_buffer"] = False
     elif override == "dtype":
         metadata.get_dtypes = lambda: [torch.bfloat16, torch.int8]
-    assert remote_fill_tp_independent(config, metadata) is (override is None)
+    qualified = remote_fill_tp_independent(
+        config, metadata, cpu_destination=cpu_destination
+    )
+    assert qualified is (override is None)
+    if cpu_destination:
+        assert not remote_fill_tp_independent(config, metadata)  # producer
+        config.pd_role = "sender"
+        assert not remote_fill_tp_independent(config, metadata, cpu_destination=True)
 
 
 @pytest.mark.parametrize("policy", [(), (True,) * 16 + (False,) * 6])
@@ -1938,20 +1950,25 @@ def _metadata(*, world_size: int, first: bool = True) -> SimpleNamespace:
     )
 
 
-@pytest.mark.parametrize("replicated", [False, True])
+@pytest.mark.parametrize(
+    "replicated,cpu_shared", [(False, False), (True, False), (False, True)]
+)
 @pytest.mark.parametrize("shared_group1", [False, True])
-@pytest.mark.parametrize("source_tp", [4, 8])
+@pytest.mark.parametrize("source_tp,destination_tp", [(4, 4), (8, 4), (4, 2)])
 @pytest.mark.parametrize("indexer_policy", [None, (), (True, False)])
 def test_runtime_tp_qualification_matches_negotiated_groups(
     monkeypatch: pytest.MonkeyPatch,
     replicated: bool,
+    cpu_shared: bool,
     shared_group1: bool,
     source_tp: int,
+    destination_tp: int,
     indexer_policy: tuple[bool, ...] | None,
 ) -> None:
     """Runtime negotiation, including its legacy default, must keep paired TP strict."""
     monkeypatch.setenv("PYTHONHASHSEED", "0")
     config = _config(shared=True)
+    config.pd_role = "receiver"
     config.dsa_group1_load_mode = "persistent_direct_hbm"
     config.remote_url = "mooncakestore://host"
     config.extra_config = dict(
@@ -1959,8 +1976,9 @@ def test_runtime_tp_qualification_matches_negotiated_groups(
         mooncake_page_first_multi_buffer=True,
         mooncake_layer_merged_page_objects=True,
     )
-    metadata = _metadata(world_size=4)
+    metadata = _metadata(world_size=destination_tp)
     metadata.mla_cache_tp_replicated = replicated
+    metadata.mla_cache_cpu_source_tp_shared = cpu_shared
     metadata.get_dtypes = lambda: [torch.bfloat16, torch.bfloat16]
     if indexer_policy is not None:
         metadata.indexer_c8_layout = IndexerC8Layout(c8_layers=indexer_policy)
@@ -2024,11 +2042,13 @@ def test_runtime_tp_qualification_matches_negotiated_groups(
         )
         client = RemoteFillClient(InProcessRemoteFillTransport(runtime.service))
         response = client.execute(request)
-        accepted = source_tp == 4 or (replicated and not shared_group1)
+        accepted = source_tp == destination_tp or (
+            (replicated or cpu_shared) and not shared_group1
+        )
         assert response.code is (
             ResultCode.OK if accepted else ResultCode.RESERVATION_REJECTED
         )
-        assert runtime.placement.destination_tp_size == 4
+        assert runtime.placement.destination_tp_size == destination_tp
         assert runtime.placement.destination_dp_size == 4
         assert runtime.lifecycle.direct_groups == ((0, 1) if shared_group1 else (0,))
     finally:

@@ -67,16 +67,24 @@ _DESCRIPTOR_VERIFICATION_CAPABILITY_BYTES = 32
 
 
 def remote_fill_tp_independent(
-    config: LMCacheEngineConfig, metadata: LMCacheMetadata
+    config: LMCacheEngineConfig,
+    metadata: LMCacheMetadata,
+    *,
+    cpu_destination: bool = False,
 ) -> bool:
     """Qualify TP-independent split-group pages from local startup metadata.
 
-    Native topology establishes replicated MLA vectors; the existing source and
-    destination tensor preflights still validate their physical planes/strides.
-    Only G0 is pushed to shared TP0 CPU memory. G1 keeps its persistent HBM path.
+    A producer needs replicated MLA vectors. A decoder can also receive complete
+    Group-0 pages in its shared CPU slab while DCP shards its HBM destinations.
+    Group 1 keeps its persistent HBM path.
     """
+    shared_destination = (
+        cpu_destination
+        and getattr(config, "pd_role", None) == "receiver"
+        and getattr(metadata, "mla_cache_cpu_source_tp_shared", False)
+    )
     if not (
-        getattr(metadata, "mla_cache_tp_replicated", False)
+        (getattr(metadata, "mla_cache_tp_replicated", False) or shared_destination)
         and metadata.use_mla
         and config.dsa_two_groups
         and config.enable_sparse_attention
@@ -1727,7 +1735,7 @@ def create_decoder_remote_fill_runtime(
         negotiation=negotiation,
         tp_independent=(
             not negotiation.shared_group1
-            and remote_fill_tp_independent(config, metadata)
+            and remote_fill_tp_independent(config, metadata, cpu_destination=True)
         ),
         page_lifecycle=lifecycle,
         limits=limits,

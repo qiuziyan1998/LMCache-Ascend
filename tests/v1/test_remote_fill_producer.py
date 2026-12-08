@@ -525,7 +525,9 @@ def test_negotiation_cache_distinguishes_destination_tp() -> None:
     assert not cache.contains(cache.key(_handoff(destination_tp_size=8), spec))
 
 
-@pytest.mark.parametrize("source_tp,destination_tp", [(8, 4), (4, 8), (1, 4), (4, 4)])
+@pytest.mark.parametrize(
+    "source_tp,destination_tp", [(8, 4), (4, 8), (1, 4), (4, 4), (4, 2)]
+)
 @pytest.mark.parametrize("qualified", [False, True])
 def test_coordinator_qualifies_tp_mismatch_only(
     source_tp: int, destination_tp: int, qualified: bool
@@ -549,7 +551,9 @@ def test_coordinator_qualifies_tp_mismatch_only(
     )
 
 
-@pytest.mark.parametrize("source_tp,destination_tp", [(8, 4), (4, 8), (1, 4), (4, 4)])
+@pytest.mark.parametrize(
+    "source_tp,destination_tp", [(8, 4), (4, 8), (1, 4), (4, 4), (4, 2)]
+)
 @pytest.mark.parametrize("destination_dp_rank", range(4))
 @pytest.mark.parametrize("qualified", [False, True])
 @pytest.mark.parametrize("valid_tokens", [1024, 754])
