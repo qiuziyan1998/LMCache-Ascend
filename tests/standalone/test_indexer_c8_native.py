@@ -338,7 +338,8 @@ def test_paired_bank_copy_roundtrip_and_unused_rows(grouped):
     assert scales.cpu().view(-1)[unused].eq(0).all()
 
 
-def test_affine_resident_packets_preserve_independent_key_and_scale_pages():
+@pytest.mark.parametrize("dense_lookup", [False, True])
+def test_resident_packets_preserve_independent_key_and_scale_pages(dense_lookup):
     slots = torch.tensor([254, 255, 256, 257, 385, 571], dtype=torch.int64)
     fields = torch.tensor([[[0, 4], [1, 4]], [[0, 8], [3, 8]]], dtype=torch.int64)
     k = torch.arange(10 * 128 * 128).to(torch.int8).view(10, 128, 1, 128)
@@ -349,7 +350,11 @@ def test_affine_resident_packets_preserve_independent_key_and_scale_pages():
         .view(20, 128, 1, 1)
     )
     keys, scales = k.npu(), s.npu()
-    state = c_ops.IndexerC8State(keys, scales, 1, fields.npu(), 6)
+    pages = torch.arange(6)
+    native_map = fields
+    if dense_lookup:
+        native_map = (fields[:, pages % 2, 0] + (pages // 2) * fields[:, pages % 2, 1]).int()
+    state = c_ops.IndexerC8State(keys, scales, 1, native_map.npu(), 6)
     data = torch.full(
         (32 + 130 * len(slots) + 32,), 173, dtype=torch.uint8, device="npu"
     )

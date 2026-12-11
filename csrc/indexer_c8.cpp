@@ -34,14 +34,19 @@ IndexerC8State::IndexerC8State(torch::Tensor key, c10::optional<torch::Tensor> s
               "C8 destinations require paired contiguous PA_BSND storage");
   if (logical_blocks) {
     TORCH_CHECK(logical_blocks > 0 && block_map.defined() && factor == 1 &&
-                block_map.device() == keys.device() && block_map.scalar_type() == at::kLong &&
-                block_map.is_contiguous() && block_map.dim() == 3 &&
-                block_map.size(0) == (quantized ? 2 : 1) && block_map.size(1) > 0 &&
-                block_map.size(2) == 2 && logical_blocks % block_map.size(1) == 0,
-                "Resident indexer requires [planes, children, 2] int64 page coefficients");
-    // Negative factors distinguish compact affine maps from dense legacy LUTs
-    // in both the per-layer and the grouped launch descriptors.
-    slot_factor = -block_map.size(1);
+                block_map.device() == keys.device() && block_map.is_contiguous() &&
+                block_map.dim() >= 2 && block_map.size(0) == (quantized ? 2 : 1),
+                "Resident indexer requires one page map per cache plane");
+    if (block_map.dim() == 2) {
+      TORCH_CHECK(block_map.scalar_type() == at::kInt && block_map.size(1) == logical_blocks,
+                  "Resident page lookup requires [planes, logical_blocks] int32 page IDs");
+      slot_factor = 0;  // Independent K and scale rows in the shared dense lookup.
+    } else {
+      TORCH_CHECK(block_map.dim() == 3 && block_map.scalar_type() == at::kLong &&
+                  block_map.size(1) > 0 && block_map.size(2) == 2 &&
+                  logical_blocks % block_map.size(1) == 0, "Invalid resident page coefficients");
+      slot_factor = -block_map.size(1);
+    }
     cache_slots = logical_blocks * 128;
   } else {
     TORCH_CHECK(!block_map.defined() || (quantized && factor == 1 &&

@@ -87,7 +87,12 @@ class IndexerC8Copy {
         }
         int64_t physical_slot;
         int64_t scale_slot;
-        if (slot_factor < 0) {
+        if (slot_factor == 0) {
+          const int64_t block = slot / 128;
+          physical_slot = static_cast<int64_t>(block_ids.GetValue(block)) * 128 + slot % 128;
+          scale_slot = scale_base == nullptr ? 0 :
+              static_cast<int64_t>(block_ids.GetValue(cache_slots / 128 + block)) * 128 + slot % 128;
+        } else if (slot_factor < 0) {
           const int64_t width = -slot_factor;
           const int64_t block = slot / 128;
           const int64_t parent = block / width;

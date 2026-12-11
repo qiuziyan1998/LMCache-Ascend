@@ -449,8 +449,9 @@ def test_legacy_source_to_paired_bank_destination_preserves_wire_bytes(
 
 
 @pytest.mark.parametrize("layerwise", [False, True])
+@pytest.mark.parametrize("shared_map", [False, True])
 def test_resident_borrowed_pages_restore_dense_wire_bytes(
-    connector, layerwise, monkeypatch
+    connector, layerwise, shared_map, monkeypatch
 ):
     # Load just the native-page CPU planner, without importing the NPU runtime.
     import importlib.util
@@ -470,6 +471,15 @@ def test_resident_borrowed_pages_restore_dense_wire_bytes(
     layout.layer_slot_factors = (1, 1)
     fields = ((((0, 4), (1, 4)), ((0, 8), (3, 8))), (((0, 3), (1, 3)),))
     layout.resident_addressing = SimpleNamespace(logical_blocks=6, layers=fields)
+    if shared_map:
+        table = torch.tensor([[0, 1, 4, 5, 8, 9], [0, 3, 8, 11, 16, 19],
+                              [0, 1, 3, 4, 6, 7]], dtype=torch.int32)
+        layout.resident_addressing.lookup = SimpleNamespace(host=table, on_device=lambda _: table)
+    native_map, layout.resident_maps_cpu, layout.resident_plane_indices = planner.bind_resident_maps(
+        layout.resident_addressing, "cpu"
+    )
+    if shared_map:
+        assert native_map is table
     shapes = ((10, 128, torch.int8), (20, 1, torch.float16), (8, 128, torch.bfloat16))
     planes = [
         torch.full((pages, 128, 1, dim), 42, dtype=dtype)

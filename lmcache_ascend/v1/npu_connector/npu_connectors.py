@@ -1556,6 +1556,8 @@ class _GroupLayout:
         "block_map_device",
         "resident_addressing",
         "resident_maps_device",
+        "resident_maps_cpu",
+        "resident_plane_indices",
     )
 
     def __init__(self) -> None:
@@ -1581,6 +1583,8 @@ class _GroupLayout:
         self.block_map_device = None
         self.resident_addressing = None
         self.resident_maps_device = ()
+        self.resident_maps_cpu = ()
+        self.resident_plane_indices = ()
 
 
 @dataclass(frozen=True, eq=False)
@@ -5989,10 +5993,8 @@ class VLLMPagedMemLayerwiseNPUConnector(VLLMPagedMemLayerwiseGPUConnector):
                     physical_runs as resident_runs,
                 )
 
-                fields = [field for layer in address.layers for field in layer]
-                distinct = tuple(dict.fromkeys(fields))
-                field_index = {field: i for i, field in enumerate(distinct)}
-                plane_index = tuple(field_index[field] for field in fields)
+                distinct = layout.resident_maps_cpu
+                plane_index = layout.resident_plane_indices
             planes = len(tensor_meta) // group_layers
             if c8:
                 plane_offsets, plane_factors, plane_mapped = [0], [], []
@@ -6055,8 +6057,9 @@ class VLLMPagedMemLayerwiseNPUConnector(VLLMPagedMemLayerwiseGPUConnector):
                 if address is not None:
                     # Address-equivalent planes reuse their translation. Input is
                     # already a list of contiguous logical runs, not individual tokens.
-                    translated = [resident_runs(runs, field) for field in distinct]
-                    plane_runs = [translated[i] for i in plane_index]
+                    plane_runs = [resident_runs(runs, field) for field in distinct]
+                    if plane_index:
+                        plane_runs = [plane_runs[i] for i in plane_index]
                 physical_runs = runs
                 if remap_slots:
                     block_map = getattr(layout, "block_map_cpu", None)
@@ -7252,13 +7255,14 @@ class VLLMPagedMemLayerwiseNPUConnector(VLLMPagedMemLayerwiseGPUConnector):
                     indexer_tensor.shape[-2] * indexer_tensor.shape[-1]
                 )
                 if layout.resident_addressing is not None:
+                    from lmcache_ascend.v1.npu_connector.resident_indexer import bind_resident_maps
+
                     address = layout.resident_addressing
                     if len(address.layers) != len(kv_caches):
                         raise ValueError(
                             "Registered indexer owners disagree with resident address layout"
                         )
                     widths = []
-                    coefficients = []
                     for i, (fields, planes) in enumerate(
                         zip(address.layers, kv_caches, strict=True)
                     ):
@@ -7288,9 +7292,8 @@ class VLLMPagedMemLayerwiseNPUConnector(VLLMPagedMemLayerwiseGPUConnector):
                         widths.append(
                             sum(t[0, 0].numel() * t.element_size() for t in planes)
                         )
-                        coefficients.extend(fields)
-                    device_map = torch.tensor(
-                        coefficients, dtype=torch.int64, device=layout.kv_device
+                    device_map, layout.resident_maps_cpu, layout.resident_plane_indices = bind_resident_maps(
+                        address, layout.kv_device
                     )
                     layout.resident_maps_device = device_map.split(
                         [len(fields) for fields in address.layers]
