@@ -10,7 +10,8 @@ struct IndexerC8State {
   int64_t key_bytes, slot_factor;
   uint32_t cores;
   IndexerC8State(torch::Tensor keys, c10::optional<torch::Tensor> scales,
-                 int64_t slot_factor = 1, c10::optional<torch::Tensor> block_map = c10::nullopt);
+                 int64_t slot_factor = 1, c10::optional<torch::Tensor> block_map = c10::nullopt,
+                 int64_t logical_blocks = 0);
 };
 
 struct IndexerC8GroupState {

@@ -54,7 +54,12 @@ class IndexerC8Copy {
       const int64_t slot_factor = layers > 1 ? key_planes.GetValue(3 * layers + layer) : single_slot_factor;
       GM_ADDR map_base = layers > 1 ? reinterpret_cast<GM_ADDR>(key_planes.GetValue(4 * layers + layer)) : block_map;
       AscendC::GlobalTensor<int32_t> block_ids;
-      if (map_base != nullptr) block_ids.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t *>(map_base));
+      AscendC::GlobalTensor<int64_t> coefficients;
+      if (slot_factor < 0) {
+        coefficients.SetGlobalBuffer(reinterpret_cast<__gm__ int64_t *>(map_base));
+      } else if (map_base != nullptr) {
+        block_ids.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t *>(map_base));
+      }
       const int64_t start = fixed_chunks ? chunk * capacity : starts.GetValue(chunk);
       const int64_t remaining = slot_count - start;
       const int64_t count = fixed_chunks ? (remaining < capacity ? remaining : capacity)
@@ -80,18 +85,33 @@ class IndexerC8Copy {
                mapping.GetValue(start + token + run) == slot + run) {
           ++run;
         }
-        const int64_t physical_slot = map_base == nullptr
-            ? slot + (slot / 128) * (slot_factor - 1) * 128
-            : static_cast<int64_t>(block_ids.GetValue(slot / 128)) * 128 + slot % 128;
-        if (physical_slot < 0 || physical_slot + run > cache_slots * slot_factor) {
-          token += run;
-          continue;
+        int64_t physical_slot;
+        int64_t scale_slot;
+        if (slot_factor < 0) {
+          const int64_t width = -slot_factor;
+          const int64_t block = slot / 128;
+          const int64_t parent = block / width;
+          const int64_t child = (block % width) * 2;
+          physical_slot = (coefficients.GetValue(child) +
+                           parent * coefficients.GetValue(child + 1)) * 128 + slot % 128;
+          scale_slot = scale_base == nullptr ? 0 :
+              (coefficients.GetValue(2 * width + child) +
+               parent * coefficients.GetValue(2 * width + child + 1)) * 128 + slot % 128;
+        } else {
+          physical_slot = map_base == nullptr
+              ? slot + (slot / 128) * (slot_factor - 1) * 128
+              : static_cast<int64_t>(block_ids.GetValue(slot / 128)) * 128 + slot % 128;
+          if (physical_slot < 0 || physical_slot + run > cache_slots * slot_factor) {
+            token += run;
+            continue;
+          }
+          scale_slot = physical_slot;
         }
         Copy(reinterpret_cast<GM_ADDR>(packet) + token * key_bytes,
              key_base + physical_slot * key_bytes, run * key_bytes, from_npu);
         if (scale_base != nullptr) {
           Copy(reinterpret_cast<GM_ADDR>(packet) + count * key_bytes + token * kScaleBytes,
-               scale_base + physical_slot * kScaleBytes, run * kScaleBytes, from_npu);
+               scale_base + scale_slot * kScaleBytes, run * kScaleBytes, from_npu);
         }
         token += run;
       }

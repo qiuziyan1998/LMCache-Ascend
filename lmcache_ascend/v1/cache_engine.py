@@ -4828,6 +4828,7 @@ class AscendLMCacheEngine(AscendCPUCacheOperations, LMCacheEngine):
         compact_destination = (
             1 in handled_groups
             and getattr(self.gpu_connector, "indexer_c8_layout", None) is None
+            and getattr(self.gpu_connector, "resident_indexer_addressing", None) is None
         )
         destination_planner = getattr(
             self.gpu_connector,

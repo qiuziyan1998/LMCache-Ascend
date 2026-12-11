@@ -226,7 +226,7 @@ def create_storage_runtime(runtime_config: dict[str, Any]) -> Any:
     allowed = {item.name for item in fields(LMCacheMetadata)}
     if set(values) - allowed:
         raise ValueError("Storage bootstrap metadata contains unknown fields")
-    if values.get("indexer_hbm_block_map") is not None:
+    if values.get("indexer_hbm_block_map") is not None or values.get("resident_indexer_addressing") is not None:
         raise ValueError("Worker HBM addressing cannot cross the storage boundary")
     values["kv_dtype"] = getattr(torch, str(values["kv_dtype"]).removeprefix("torch."))
     values["kv_shape"] = tuple(values["kv_shape"])

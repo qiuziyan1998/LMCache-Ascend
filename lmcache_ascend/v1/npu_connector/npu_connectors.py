@@ -162,7 +162,7 @@ def _checkpoint_page_rows(
         ):
             raise ValueError("Checkpoint capture has invalid physical page extents")
         if layout.indexer_c8 and (
-            any(dtype != torch.uint8 for dtype in page.get_dtypes())
+            any(dtype != getattr(layout, "storage_dtype", torch.uint8) for dtype in page.get_dtypes())
             or any(
                 b - a < (end - start) * layout.layer_token_bytes[layer]
                 for layer, (a, b) in enumerate(pairwise(offsets))
@@ -1554,6 +1554,8 @@ class _GroupLayout:
         "layer_token_bytes",
         "block_map_cpu",
         "block_map_device",
+        "resident_addressing",
+        "resident_maps_device",
     )
 
     def __init__(self) -> None:
@@ -1577,6 +1579,8 @@ class _GroupLayout:
         self.layer_token_bytes: tuple[int, ...] = ()
         self.block_map_cpu = None
         self.block_map_device = None
+        self.resident_addressing = None
+        self.resident_maps_device = ()
 
 
 @dataclass(frozen=True, eq=False)
@@ -1631,6 +1635,7 @@ class VLLMPagedMemLayerwiseNPUConnector(VLLMPagedMemLayerwiseGPUConnector):
         **kwargs,
     ):
         self.indexer_c8_layout = kwargs.pop("indexer_c8_layout", None)
+        self.resident_indexer_addressing = kwargs.pop("resident_indexer_addressing", None)
         self.indexer_hbm_block_map = kwargs.pop("indexer_hbm_block_map", None)
         mapping = self.indexer_hbm_block_map
         if mapping is not None and (
@@ -3884,7 +3889,8 @@ class VLLMPagedMemLayerwiseNPUConnector(VLLMPagedMemLayerwiseGPUConnector):
             )
 
         binding = registered_destination_layout
-        c8 = kv_group == 1 and getattr(self, "indexer_c8_layout", None) is not None
+        c8 = kv_group == 1 and (getattr(self, "indexer_c8_layout", None) is not None
+                                or getattr(self, "resident_indexer_addressing", None) is not None)
         if binding is not None and (
             binding is not getattr(self, "_sealed_sparse_destination_layout", None)
             or kv_group != 0
@@ -3943,7 +3949,21 @@ class VLLMPagedMemLayerwiseNPUConnector(VLLMPagedMemLayerwiseGPUConnector):
                     layer[1] if len(layer) == 2 else None,
                     self._group_layouts[kv_group].layer_slot_factors[i],
                     **(
-                        {"block_map": self._group_layouts[kv_group].block_map_device}
+                        {
+                            "block_map": self._group_layouts[
+                                kv_group
+                            ].resident_maps_device[i],
+                            "logical_blocks": self._group_layouts[
+                                kv_group
+                            ].resident_addressing.logical_blocks,
+                        }
+                        if getattr(
+                            self._group_layouts[kv_group], "resident_addressing", None
+                        )
+                        is not None
+                        else {
+                            "block_map": self._group_layouts[kv_group].block_map_device
+                        }
                         if getattr(
                             self._group_layouts[kv_group], "block_map_device", None
                         )
@@ -5436,7 +5456,8 @@ class VLLMPagedMemLayerwiseNPUConnector(VLLMPagedMemLayerwiseGPUConnector):
             if chunk_sizes_npu is not chunk_offsets_npu:
                 chunk_sizes_npu.record_stream(transfer_stream)
 
-        if kv_group == 1 and getattr(self, "indexer_c8_layout", None) is not None:
+        if kv_group == 1 and (getattr(self, "indexer_c8_layout", None) is not None
+                              or getattr(self, "resident_indexer_addressing", None) is not None):
             if total_tokens != num_tokens:
                 raise ValueError("C8 transfer requires an exact slot-mapping window")
             if defer_consumer_wait:
@@ -5656,7 +5677,9 @@ class VLLMPagedMemLayerwiseNPUConnector(VLLMPagedMemLayerwiseGPUConnector):
                     layer[0].dtype == torch.int8
                     and (
                         layer[1].dtype != torch.float16
-                        or layer[1].shape != (*layer[0].shape[:3], 1)
+                        or layer[1].shape[1:] != (*layer[0].shape[1:3], 1)
+                        or (getattr(layout, "resident_addressing", None) is None
+                            and layer[1].shape[0] != layer[0].shape[0])
                     )
                 )
                 or (layer[0].dtype != torch.int8 and layer[0].dtype != self.dtype)
@@ -5730,15 +5753,17 @@ class VLLMPagedMemLayerwiseNPUConnector(VLLMPagedMemLayerwiseGPUConnector):
                 return self._reject_direct_page_plan(
                     kv_group, "page_byte_layout_mismatch"
                 )
-            slot_capacity = (
-                min(
+            address = getattr(layout, "resident_addressing", None)
+            if address is not None:
+                slot_capacity = address.logical_blocks * layers[0][0].shape[1]
+            elif c8:
+                slot_capacity = min(
                     int(layer[0].shape[0] * layer[0].shape[1])
                     // layout.layer_slot_factors[i]
                     for i, layer in enumerate(layers)
                 )
-                if c8
-                else min(int(tensor.shape[0] * tensor.shape[1]) for tensor in owners)
-            )
+            else:
+                slot_capacity = min(int(tensor.shape[0] * tensor.shape[1]) for tensor in owners)
             getattr(self, "_direct_page_plan_rejections", {}).pop(kv_group, None)
             return tensor_meta, owners, slot_capacity
         except (AttributeError, IndexError, RuntimeError, TypeError, ValueError) as exc:
@@ -5783,6 +5808,8 @@ class VLLMPagedMemLayerwiseNPUConnector(VLLMPagedMemLayerwiseGPUConnector):
                     kv_group, "compact_layout_requires_group1"
                 )
             tensor_meta, owners, slot_capacity = direct_layout
+            if getattr(self._group_layouts[kv_group], "resident_addressing", None) is not None:
+                return self._reject_direct_page_plan(kv_group, "resident_planes_have_independent_addresses")
             if len(tensor_meta) != self._expected_group_layers(kv_group):
                 # Compact descriptors encode one buffer per physical layer.
                 # Composite C8 pages use the existing byte-vector planner.
@@ -5956,6 +5983,16 @@ class VLLMPagedMemLayerwiseNPUConnector(VLLMPagedMemLayerwiseGPUConnector):
             group_layers = self._expected_group_layers(kv_group)
             layout = self._group_layouts[kv_group]
             c8 = getattr(layout, "indexer_c8", False)
+            address = getattr(layout, "resident_addressing", None)
+            if address is not None:
+                from lmcache_ascend.v1.npu_connector.resident_indexer import (
+                    physical_runs as resident_runs,
+                )
+
+                fields = [field for layer in address.layers for field in layer]
+                distinct = tuple(dict.fromkeys(fields))
+                field_index = {field: i for i, field in enumerate(distinct)}
+                plane_index = tuple(field_index[field] for field in fields)
             planes = len(tensor_meta) // group_layers
             if c8:
                 plane_offsets, plane_factors, plane_mapped = [0], [], []
@@ -6014,6 +6051,12 @@ class VLLMPagedMemLayerwiseNPUConnector(VLLMPagedMemLayerwiseGPUConnector):
                     for left, right in pairwise(boundaries)
                 ]
 
+                plane_runs = None
+                if address is not None:
+                    # Address-equivalent planes reuse their translation. Input is
+                    # already a list of contiguous logical runs, not individual tokens.
+                    translated = [resident_runs(runs, field) for field in distinct]
+                    plane_runs = [translated[i] for i in plane_index]
                 physical_runs = runs
                 if remap_slots:
                     block_map = getattr(layout, "block_map_cpu", None)
@@ -6043,7 +6086,7 @@ class VLLMPagedMemLayerwiseNPUConnector(VLLMPagedMemLayerwiseGPUConnector):
                         for plane in range(first, last):
                             base, token_bytes = tensor_meta[plane]
                             for slot, count in (
-                                physical_runs
+                                plane_runs[plane] if plane_runs is not None else physical_runs
                                 if plane_factors[plane] == 2 or plane_mapped[plane]
                                 else runs
                             ):
@@ -6418,9 +6461,9 @@ class VLLMPagedMemLayerwiseNPUConnector(VLLMPagedMemLayerwiseGPUConnector):
                     )
                 tensors.append([_layer_memory_tensor(obj, layer) for obj in objects])
                 if layout.indexer_c8 and any(
-                    tensor.dtype != torch.uint8
+                    tensor.dtype != getattr(layout, "storage_dtype", torch.uint8)
                     or not tensor.is_contiguous()
-                    or tensor.numel() < (end - start) * layout.layer_token_bytes[layer]
+                    or tensor.nbytes < (end - start) * layout.layer_token_bytes[layer]
                     for tensor, start, end in zip(
                         tensors[-1], starts, ends, strict=True
                     )
@@ -6592,7 +6635,7 @@ class VLLMPagedMemLayerwiseNPUConnector(VLLMPagedMemLayerwiseGPUConnector):
         fmt = self._fmt_for(kv_group)
         layout = self._layout_for(kv_group)
         if layout is not None and layout.indexer_c8:
-            width = layout.layer_token_bytes[layer_id]
+            width = layout.layer_token_bytes[layer_id] // lmc_tensor.element_size()
             if lmc_tensor.numel() % width:
                 raise ValueError("Indexer packet does not contain complete tokens")
             return lmc_tensor.numel() // width
@@ -6627,7 +6670,7 @@ class VLLMPagedMemLayerwiseNPUConnector(VLLMPagedMemLayerwiseGPUConnector):
         fmt = self._fmt_for(kv_group)
         layout = self._layout_for(kv_group)
         c8_width = (
-            layout.layer_token_bytes[layer_id]
+            layout.layer_token_bytes[layer_id] // getattr(layout, "storage_dtype", torch.uint8).itemsize
             if layout is not None and layout.indexer_c8
             else 0
         )
@@ -7008,18 +7051,19 @@ class VLLMPagedMemLayerwiseNPUConnector(VLLMPagedMemLayerwiseGPUConnector):
             for tensor, tokens in zip(tensors, sizes, strict=True):
                 size = tokens * token_bytes
                 if (
-                    tensor.dtype != torch.uint8
+                    tensor.dtype != staging.dtype
                     or not tensor.is_contiguous()
-                    or tensor.numel() < size
+                    or tensor.nbytes < size
                 ):
                     raise ValueError(
                         "C8 staging requires complete contiguous byte packets"
                     )
-                view = staging.narrow(0, offset, size)
+                elements = size // tensor.element_size()
+                view = staging.narrow(0, offset, elements)
                 if not from_npu:
-                    view.copy_(tensor.view(-1)[:size], non_blocking=True)
+                    view.copy_(tensor.view(-1)[:elements], non_blocking=True)
                 views.append(view)
-                offset += size
+                offset += elements
             raw_ptrs = [view.data_ptr() for view in views]
             _dva_fn = getattr(
                 self, "_dva_to_int64_tensor", None
@@ -7042,6 +7086,9 @@ class VLLMPagedMemLayerwiseNPUConnector(VLLMPagedMemLayerwiseGPUConnector):
         device: Optional[torch.device] = None,
         layout_hints: Optional[LayoutHints] = None,
     ) -> "VLLMPagedMemLayerwiseNPUConnector":
+        if (getattr(metadata, "resident_indexer_addressing", None) is not None
+                and getattr(lmc_ops, "RESIDENT_INDEXER_ABI", 0) != 1):
+            raise RuntimeError("Resident indexer storage requires the updated LMCache-Ascend extension")
         if getattr(metadata, "indexer_c8_layout", None) is not None and not all(
             hasattr(lmc_ops, name)
             for name in (
@@ -7079,6 +7126,7 @@ class VLLMPagedMemLayerwiseNPUConnector(VLLMPagedMemLayerwiseGPUConnector):
             max_staging_tokens=max_staging_tokens,
             indexer_c8_layout=getattr(metadata, "indexer_c8_layout", None),
             indexer_hbm_block_map=getattr(metadata, "indexer_hbm_block_map", None),
+            resident_indexer_addressing=getattr(metadata, "resident_indexer_addressing", None),
             worker_id=metadata.worker_id,
         )
 
@@ -7117,10 +7165,16 @@ class VLLMPagedMemLayerwiseNPUConnector(VLLMPagedMemLayerwiseGPUConnector):
         layout = self._group_layouts.get(kv_group)
         if layout is None:
             layout = _GroupLayout()
-            layout.indexer_c8 = (
+            layout.resident_addressing = (
+                getattr(self, "resident_indexer_addressing", None)
+                if kv_group == 1
+                else None
+            )
+            wire_c8 = (
                 kv_group == 1 and getattr(self, "indexer_c8_layout", None) is not None
             )
-            layout.storage_dtype = torch.uint8 if layout.indexer_c8 else self.dtype
+            layout.indexer_c8 = wire_c8 or layout.resident_addressing is not None
+            layout.storage_dtype = torch.uint8 if wire_c8 else self.dtype
             # Both groups need the two-group hint: kv_group=0 is MLA_LATENT
             # and kv_group=1 is DSA_INDEX. Without it, equal latent/PE widths
             # can be mistaken for ordinary SEPARATE_KV at TP=8-like shapes.
@@ -7197,7 +7251,56 @@ class VLLMPagedMemLayerwiseNPUConnector(VLLMPagedMemLayerwiseGPUConnector):
                 layout.dsa_hidden_dims = (
                     indexer_tensor.shape[-2] * indexer_tensor.shape[-1]
                 )
-                if layout.indexer_c8:
+                if layout.resident_addressing is not None:
+                    address = layout.resident_addressing
+                    if len(address.layers) != len(kv_caches):
+                        raise ValueError(
+                            "Registered indexer owners disagree with resident address layout"
+                        )
+                    widths = []
+                    coefficients = []
+                    for i, (fields, planes) in enumerate(
+                        zip(address.layers, kv_caches, strict=True)
+                    ):
+                        c8 = (
+                            self.indexer_c8_layout is not None
+                            and self.indexer_c8_layout.is_c8(i)
+                        )
+                        if len(fields) != len(planes) or len(fields) != 1 + c8:
+                            raise ValueError(
+                                "Resident indexer plane count disagrees with precision"
+                            )
+                        for field, tensor in zip(fields, planes, strict=True):
+                            if not field or address.logical_blocks % len(field):
+                                raise ValueError(
+                                    "Invalid number of indexer children per bundle"
+                                )
+                            parents = address.logical_blocks // len(field)
+                            if any(
+                                a < 0
+                                or d <= 0
+                                or a + (parents - 1) * d >= tensor.shape[0]
+                                for a, d in field
+                            ):
+                                raise ValueError(
+                                    "Resident indexer map exceeds its physical plane"
+                                )
+                        widths.append(
+                            sum(t[0, 0].numel() * t.element_size() for t in planes)
+                        )
+                        coefficients.extend(fields)
+                    device_map = torch.tensor(
+                        coefficients, dtype=torch.int64, device=layout.kv_device
+                    )
+                    layout.resident_maps_device = device_map.split(
+                        [len(fields) for fields in address.layers]
+                    )
+                    layout.layer_slot_factors = (1,) * len(kv_caches)
+                    layout.layer_token_bytes = tuple(widths)
+                    layout.dsa_hidden_dims = (
+                        max(widths) // layout.storage_dtype.itemsize
+                    )
+                elif layout.indexer_c8:
                     policy = self.indexer_c8_layout
                     if policy.c8_layers and len(policy.c8_layers) != len(kv_caches):
                         raise ValueError(
@@ -7372,7 +7475,8 @@ class VLLMPagedMemLayerwiseNPUConnector(VLLMPagedMemLayerwiseGPUConnector):
                 indexer_tensor = first_layer_cache[0]
                 k_cache_shape_per_layer = indexer_tensor.shape
                 v_cache_shape_per_layer = indexer_tensor.shape
-                max_tokens = indexer_tensor.shape[0] * indexer_tensor.shape[1]
+                max_tokens = (layout.resident_addressing.logical_blocks if layout.resident_addressing is not None
+                              else indexer_tensor.shape[0]) * indexer_tensor.shape[1]
                 num_elements = max_tokens * layout.dsa_hidden_dims
             elif layout.kv_format == KVCacheFormat.DSA_KV:
                 key_tensor, value_tensor, dsa_tensor = first_layer_cache

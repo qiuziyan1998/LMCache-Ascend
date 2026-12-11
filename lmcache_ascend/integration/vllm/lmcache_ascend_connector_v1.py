@@ -36,8 +36,8 @@ logger = init_logger(__name__)
 class LMCacheAscendConnectorV1Dynamic(LMCacheConnectorV1Dynamic):
     supports_dsa_index_lmcache = True
 
-    @classmethod
-    def get_dsa_compact_startup_policy(cls, vllm_config: VllmConfig) -> Optional[tuple[int, int]]:
+    @staticmethod
+    def _startup_config(vllm_config: VllmConfig):
         # This module imports lmcache_ascend before LMCache's config singleton,
         # so the same extended config class is used by probing and construction.
         from lmcache.integration.vllm.utils import lmcache_get_or_create_config
@@ -48,7 +48,22 @@ class LMCacheAscendConnectorV1Dynamic(LMCacheConnectorV1Dynamic):
         for key, value in (getattr(transfer, "kv_connector_extra_config", None) or {}).items():
             if key.startswith("lmcache."):
                 validate_and_set_config_value(config, key[8:], value)
-        return cls._compact_policy_from_config(vllm_config, config)
+        return config
+
+    @classmethod
+    def supports_resident_indexer_pages(cls, vllm_config: VllmConfig) -> bool:
+        config = cls._startup_config(vllm_config)
+        return bool(
+            config.dsa_two_groups
+            and config.use_layerwise
+            and config.pd_role != "sender"
+        )
+
+    @classmethod
+    def get_dsa_compact_startup_policy(
+        cls, vllm_config: VllmConfig
+    ) -> Optional[tuple[int, int]]:
+        return cls._compact_policy_from_config(vllm_config, cls._startup_config(vllm_config))
 
     @staticmethod
     def _compact_policy_from_config(vllm_config: VllmConfig, config: Any) -> Optional[tuple[int, int]]:

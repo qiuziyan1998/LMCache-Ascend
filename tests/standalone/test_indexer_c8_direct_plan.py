@@ -446,3 +446,72 @@ def test_legacy_source_to_paired_bank_destination_preserves_wire_bytes(
         unused[selected] = False
         for plane in planes:
             assert plane.flatten(0, 1)[unused].eq(42).all()
+
+
+@pytest.mark.parametrize("layerwise", [False, True])
+def test_resident_borrowed_pages_restore_dense_wire_bytes(
+    connector, layerwise, monkeypatch
+):
+    # Load just the native-page CPU planner, without importing the NPU runtime.
+    import importlib.util
+    import sys
+
+    name = "lmcache_ascend.v1.npu_connector.resident_indexer"
+    path = (
+        Path(__file__).parents[2]
+        / "lmcache_ascend/v1/npu_connector/resident_indexer.py"
+    )
+    spec = importlib.util.spec_from_file_location(name, path)
+    planner = importlib.util.module_from_spec(spec)
+    monkeypatch.setitem(sys.modules, name, planner)
+    spec.loader.exec_module(planner)
+    layout = connector._group_layouts[1]
+    layout.layer_token_bytes = (130, 256)
+    layout.layer_slot_factors = (1, 1)
+    fields = ((((0, 4), (1, 4)), ((0, 8), (3, 8))), (((0, 3), (1, 3)),))
+    layout.resident_addressing = SimpleNamespace(logical_blocks=6, layers=fields)
+    shapes = ((10, 128, torch.int8), (20, 1, torch.float16), (8, 128, torch.bfloat16))
+    planes = [
+        torch.full((pages, 128, 1, dim), 42, dtype=dtype)
+        for pages, dim, dtype in shapes
+    ]
+    caches = [(planes[0], planes[1]), (planes[2],)]
+    slots = torch.tensor(
+        [2 * 128 + 126, 2 * 128 + 127, 3 * 128, 3 * 128 + 1, 4 * 128 + 47, 5 * 128 + 53]
+    )
+    inputs = [
+        torch.arange(len(slots) * dim).reshape(len(slots), 1, dim).to(dtype)
+        for _, dim, dtype in shapes
+    ]
+    packets = [t.contiguous().view(torch.uint8).numpy().tobytes() for t in inputs]
+    packets = (
+        [packets[0] + packets[1], packets[2]] if layerwise else [b"".join(packets)]
+    )
+    destinations = connector.plan_direct_page_destinations(
+        caches, slots, [0], [len(slots)], 1, layerwise
+    )
+    assert destinations is not None, connector._direct_page_plan_rejections
+    for packet, pointers, sizes in zip(packets, *destinations[:2], strict=True):
+        start = 0
+        for pointer, size in zip(pointers, sizes, strict=True):
+            ctypes.memmove(pointer, packet[start : start + size], size)
+            start += size
+        assert start == len(packet)
+    for plane, values, coefficients in zip(
+        planes, inputs, (*fields[0], *fields[1]), strict=True
+    ):
+        expected = torch.full_like(plane, 42)
+        for row, slot in enumerate(slots.tolist()):
+            page, token = divmod(slot, 128)
+            parent, child = divmod(page, 2)
+            base, stride = coefficients[child]
+            expected[base + stride * parent, token] = values[row]
+        assert torch.equal(expected, plane)
+    sources = connector.plan_direct_page_sources(
+        caches, slots, [0], [len(slots)], 1, layerwise
+    )
+    assert sources is not None, connector._direct_page_plan_rejections
+    assert [
+        b"".join(ctypes.string_at(p, n) for p, n in zip(ps, ns, strict=True))
+        for ps, ns in zip(*sources[:2], strict=True)
+    ] == packets

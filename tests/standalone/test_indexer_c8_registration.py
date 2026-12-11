@@ -281,3 +281,70 @@ def test_page_pointer_fast_path_resolves_once_per_page(widths):
         for page in pages:
             page.ref_count_down()
     assert allocator.total_allocated_size == 0
+
+
+def test_resident_worker_groups_match_producer_packet_shapes():
+    policy = IndexerC8Layout(c8_layers=(True, False))
+
+    def caches(key_pages, scale_pages, float_pages):
+        return {
+            "layer.0.attn": (
+                torch.empty(4, 128, 1, 512, dtype=torch.bfloat16),
+                torch.empty(4, 128, 1, 64, dtype=torch.bfloat16),
+            ),
+            "layer.0.indexer": (
+                torch.empty(key_pages, 128, 1, 128, dtype=torch.int8),
+                torch.empty(scale_pages, 128, 1, 1, dtype=torch.float16),
+            ),
+            "layer.5.indexer": (
+                torch.empty(float_pages, 128, 1, 128, dtype=torch.bfloat16),
+            ),
+        }
+
+    sender, receiver = KVLayerGroupsManager(), KVLayerGroupsManager()
+    build_kv_layer_groups(sender, caches(6, 6, 6), indexer_c8_layout=policy)
+    build_kv_layer_groups(
+        receiver, caches(10, 20, 8), indexer_c8_layout=policy, resident_logical_blocks=6
+    )
+
+    def describe(manager):
+        return [(g.layer_names, g.shape, g.dtype) for g in manager.kv_layer_groups]
+
+    assert describe(sender) == describe(receiver)
+
+
+@pytest.mark.parametrize("c8", [True, False])
+def test_resident_connector_registers_logical_capacity_and_storage_dtype(c8):
+    from lmcache.v1.indexer_c8 import ResidentIndexerAddressing
+    from lmcache_ascend.v1.npu_connector.npu_connectors import (
+        VLLMPagedMemLayerwiseNPUConnector,
+    )
+
+    conn = object.__new__(VLLMPagedMemLayerwiseNPUConnector)
+    conn._group_layouts, conn.use_gpu, conn.use_mla, conn.dsa_two_groups = (
+        {},
+        False,
+        True,
+        True,
+    )
+    conn.dtype, conn.lmcache_chunk_size, conn.indexer_hbm_block_map = (
+        torch.bfloat16,
+        1024,
+        None,
+    )
+    conn.indexer_c8_layout = IndexerC8Layout() if c8 else None
+    conn._reset_sparse_direct_layer_states = lambda: None
+    conn._mirror_layout = lambda _: None
+    key_field, scale_field = ((0, 4), (1, 4)), ((0, 8), (3, 8))
+    fields = (key_field, scale_field) if c8 else (key_field,)
+    conn.resident_indexer_addressing = ResidentIndexerAddressing(6, (fields,))
+    planes = (torch.empty(10, 128, 1, 128, dtype=torch.int8 if c8 else torch.bfloat16),)
+    if c8:
+        planes += (torch.empty(20, 128, 1, 1, dtype=torch.float16),)
+    layout = conn._lazy_initialize_buffer([planes], kv_group=1, init_staging=False)
+    assert layout.layer_token_bytes == ((130,) if c8 else (256,))
+    assert layout.storage_dtype == (torch.uint8 if c8 else torch.bfloat16)
+    assert len(layout.resident_maps_device) == 1
+    assert torch.equal(layout.resident_maps_device[0], torch.tensor(fields))
+    packet = torch.empty(7 * (130 if c8 else 128), dtype=layout.storage_dtype)
+    assert conn._lmc_plane_num_tokens(packet, 1, 0) == 7

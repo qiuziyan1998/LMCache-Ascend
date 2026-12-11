@@ -336,3 +336,52 @@ def test_paired_bank_copy_roundtrip_and_unused_rows(grouped):
     unused[physical] = False
     assert keys.cpu().view(-1, 128)[unused].eq(0).all()
     assert scales.cpu().view(-1)[unused].eq(0).all()
+
+
+def test_affine_resident_packets_preserve_independent_key_and_scale_pages():
+    slots = torch.tensor([254, 255, 256, 257, 385, 571], dtype=torch.int64)
+    fields = torch.tensor([[[0, 4], [1, 4]], [[0, 8], [3, 8]]], dtype=torch.int64)
+    k = torch.arange(10 * 128 * 128).to(torch.int8).view(10, 128, 1, 128)
+    s = (
+        (torch.arange(20 * 128) * 97)
+        .to(torch.int16)
+        .view(torch.float16)
+        .view(20, 128, 1, 1)
+    )
+    keys, scales = k.npu(), s.npu()
+    state = c_ops.IndexerC8State(keys, scales, 1, fields.npu(), 6)
+    data = torch.full(
+        (32 + 130 * len(slots) + 32,), 173, dtype=torch.uint8, device="npu"
+    )
+    ptrs = torch.tensor([data.data_ptr() + 32], dtype=torch.int64, device="npu")
+    start = torch.tensor([0], dtype=torch.int32, device="npu")
+    count = torch.tensor([len(slots)], dtype=torch.int32, device="npu")
+    device_slots = slots.npu()
+
+    def transfer(read):
+        c_ops.indexer_c8_transfer_prepared(
+            state, ptrs, start, count, device_slots, 128, read
+        )
+        torch.npu.synchronize()
+
+    transfer(True)
+    page = slots // 128
+    physical = [
+        (f[page % 2, 0] + (page // 2) * f[page % 2, 1]) * 128 + slots % 128
+        for f in fields
+    ]
+    expected = torch.cat(
+        [
+            plane.flatten(0, 1)[ids].contiguous().view(torch.uint8).flatten()
+            for plane, ids in zip((k, s), physical, strict=True)
+        ]
+    )
+    assert torch.equal(data.cpu()[32:-32], expected)
+    assert torch.all(data.cpu()[:32] == 173) and torch.all(data.cpu()[-32:] == 173)
+    keys.zero_()
+    scales.zero_()
+    transfer(False)
+    for src, dst, ids in zip((k, s), (keys, scales), physical, strict=True):
+        result = torch.zeros_like(src)
+        result.flatten(0, 1)[ids] = src.flatten(0, 1)[ids]
+        assert torch.equal(result.view(torch.uint8),dst.cpu().view(torch.uint8))

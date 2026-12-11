@@ -11,7 +11,7 @@
 
 namespace lmc {
 IndexerC8State::IndexerC8State(torch::Tensor key, c10::optional<torch::Tensor> scale,
-                             int64_t factor, c10::optional<torch::Tensor> mapping)
+                             int64_t factor, c10::optional<torch::Tensor> mapping, int64_t logical_blocks)
     : keys(std::move(key)), scales(scale.value_or(torch::Tensor())),
       block_map(mapping.value_or(torch::Tensor())), slot_factor(factor) {
   TORCH_CHECK(keys.device().type() == c10::DeviceType::PrivateUse1 &&
@@ -29,14 +29,27 @@ IndexerC8State::IndexerC8State(torch::Tensor key, c10::optional<torch::Tensor> s
   TORCH_CHECK((factor == 1 || (factor == 2 && quantized)) && keys.size(0) % factor == 0,
               "Invalid physical indexer block factor");
   TORCH_CHECK(!quantized || (scales.dim() == 4 &&
-                  scales.size(0) == keys.size(0) && scales.size(1) == 128 &&
+                  (logical_blocks ? scales.size(0) > 0 : scales.size(0) == keys.size(0)) && scales.size(1) == 128 &&
                   scales.size(2) == 1 && scales.size(3) == 1 && scales.is_contiguous()),
               "C8 destinations require paired contiguous PA_BSND storage");
-  TORCH_CHECK(!block_map.defined() || (quantized && factor == 1 &&
-                  block_map.device() == keys.device() && block_map.scalar_type() == at::kInt &&
-                  block_map.dim() == 1 && block_map.numel() == keys.size(0) && block_map.is_contiguous()),
-              "C8 block permutation must be a complete contiguous int32 vector on the cache device");
-  cache_slots = keys.numel() / 128 / factor;
+  if (logical_blocks) {
+    TORCH_CHECK(logical_blocks > 0 && block_map.defined() && factor == 1 &&
+                block_map.device() == keys.device() && block_map.scalar_type() == at::kLong &&
+                block_map.is_contiguous() && block_map.dim() == 3 &&
+                block_map.size(0) == (quantized ? 2 : 1) && block_map.size(1) > 0 &&
+                block_map.size(2) == 2 && logical_blocks % block_map.size(1) == 0,
+                "Resident indexer requires [planes, children, 2] int64 page coefficients");
+    // Negative factors distinguish compact affine maps from dense legacy LUTs
+    // in both the per-layer and the grouped launch descriptors.
+    slot_factor = -block_map.size(1);
+    cache_slots = logical_blocks * 128;
+  } else {
+    TORCH_CHECK(!block_map.defined() || (quantized && factor == 1 &&
+                    block_map.device() == keys.device() && block_map.scalar_type() == at::kInt &&
+                    block_map.dim() == 1 && block_map.numel() == keys.size(0) && block_map.is_contiguous()),
+                "C8 block permutation must be a complete contiguous int32 vector on the cache device");
+    cache_slots = keys.numel() / 128 / factor;
+  }
   key_bytes = 128 * keys.element_size();
   const c10::OptionalDeviceGuard guard(keys.device());
   auto platform =

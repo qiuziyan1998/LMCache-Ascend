@@ -98,6 +98,7 @@ def build_kv_layer_groups(
     kv_caches: dict[str, torch.Tensor],
     *,
     indexer_c8_layout: IndexerC8Layout | None = None,
+    resident_logical_blocks: int | None = None,
 ) -> None:
     """Build KV layer groups structure by analyzing each layer's shape and dtype.
 
@@ -125,6 +126,43 @@ def build_kv_layer_groups(
 
     indexer_layer = 0
     for idx, (layer_name, kv_cache) in enumerate(kv_caches.items()):
+        if resident_logical_blocks is not None and "indexer" in layer_name:
+            planes = kv_cache if isinstance(kv_cache, tuple) else (kv_cache,)
+            quantized = indexer_c8_layout is not None and indexer_c8_layout.is_c8(
+                indexer_layer
+            )
+            if len(planes) != 1 + quantized or planes[0].shape[1:] != (128, 1, 128):
+                raise ValueError(f"Unexpected resident indexer planes for {layer_name}")
+            if quantized and (
+                planes[0].dtype != torch.int8
+                or planes[1].dtype != torch.float16
+                or planes[1].shape[1:] != (128, 1, 1)
+            ):
+                raise ValueError(
+                    f"Unexpected resident indexer precision for {layer_name}"
+                )
+            if not quantized and planes[0].dtype not in (torch.bfloat16, torch.float16):
+                raise ValueError(
+                    f"Unexpected floating indexer precision for {layer_name}"
+                )
+            key = ("resident_indexer",)
+            if indexer_c8_layout is not None:
+                width = (
+                    256 if indexer_c8_layout.mixed else indexer_c8_layout.token_bytes
+                )
+                shape, dtype = (
+                    torch.Size([resident_logical_blocks, 128, width]),
+                    torch.uint8,
+                )
+            else:
+                shape, dtype = (
+                    torch.Size([resident_logical_blocks, 128, 128]),
+                    planes[0].dtype,
+                )
+            groups_dict[key].append((layer_name, idx))
+            group_infos[key] = (shape, dtype)
+            indexer_layer += 1
+            continue
         key, shape, dtype = _get_kv_cache_group_key_and_info(kv_cache)
         if (
             indexer_c8_layout is not None

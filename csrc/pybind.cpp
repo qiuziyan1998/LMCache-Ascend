@@ -352,10 +352,11 @@ PYBIND11_MODULE(c_ops, m) {
       .def("h2d_time_us", &Job::h2d_time_us);
 #endif
   m.attr("INDEXER_C8_BLOCK_MAP_ABI") = 1;
+  m.attr("RESIDENT_INDEXER_ABI") = 1;
   py::class_<lmc::IndexerC8State>(m, "IndexerC8State")
-      .def(py::init<torch::Tensor, c10::optional<torch::Tensor>, int64_t, c10::optional<torch::Tensor>>(),
+      .def(py::init<torch::Tensor, c10::optional<torch::Tensor>, int64_t, c10::optional<torch::Tensor>, int64_t>(),
            py::arg("keys"), py::arg("scales") = c10::nullopt, py::arg("slot_factor") = 1,
-           py::arg("block_map") = c10::nullopt);
+           py::arg("block_map") = c10::nullopt, py::arg("logical_blocks") = 0);
   py::class_<lmc::IndexerC8GroupState>(m, "IndexerC8GroupState")
       .def(py::init<std::vector<lmc::IndexerC8State>>());
   m.def("indexer_c8_group_transfer_prepared", &lmc::indexer_c8_group_transfer_prepared,
