@@ -229,6 +229,14 @@ class LMCacheAscendConnectorV1Dynamic(LMCacheConnectorV1Dynamic):
             frontiers=frontiers,
         )
 
+    def prewarm_prompt_tail(
+        self, req_id: str, positions: tuple[int, ...] | memoryview, target_slots: tuple[int, ...] | memoryview
+    ) -> bool:
+        return self._lmcache_engine.prewarm_prompt_tail(req_id, positions, target_slots)
+
+    def prewarm_fixed_prompt(self, req_id: str, plan) -> bool:
+        return self._lmcache_engine.prewarm_prompt_tail(req_id, fixed_plan=plan)
+
     def prepare_warm_sparse_graph_step(
         self,
         metadata: Any,

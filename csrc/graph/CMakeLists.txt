@@ -1,4 +1,4 @@
-# Keep the upstream kernel set; add the request-table-aware graph transfer.
+# Build the local AscendC transfers alongside the upstream kernels.
 set(KVCACHE_OPS_ROOT "${PROJECT_SOURCE_DIR}/third_party/kvcache-ops")
 file(GLOB KERNEL_FILES
   "${KVCACHE_OPS_ROOT}/kernels/*.cpp"
@@ -8,6 +8,7 @@ file(GLOB KERNEL_FILES
   "${KVCACHE_OPS_ROOT}/kernels/multi_layer/*.cpp"
 )
 list(APPEND KERNEL_FILES
+  "${CMAKE_CURRENT_SOURCE_DIR}/prompt_prewarm_kernel.cpp"
   "${CMAKE_CURRENT_SOURCE_DIR}/sparse_graph_kernel.cpp"
   "${PROJECT_SOURCE_DIR}/csrc/indexer_c8/kernel.cpp"
 )

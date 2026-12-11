@@ -877,6 +877,33 @@ void publish_sparse_copy_plan(const torch::Tensor &counts, torch::Tensor &dense_
   cmd.Run();
 }
 
+void fused_prompt_prewarm(const torch::Tensor &metadata, int64_t layers,
+                          int64_t chunks, int64_t chunk_size, int64_t k_bytes,
+                          int64_t pe_bytes) {
+  TORCH_CHECK(metadata.device().is_privateuseone() && metadata.scalar_type() == at::kLong &&
+                  metadata.dim() == 2 && metadata.size(1) == 4 && metadata.is_contiguous(),
+              "Prompt prewarm needs a contiguous int64 NPU descriptor matrix");
+  constexpr int64_t limit = std::numeric_limits<int32_t>::max();
+  TORCH_CHECK(layers > 0 && layers < metadata.size(0) && metadata.size(0) <= limit &&
+                  chunks > 0 && chunks <= limit && chunk_size > 0 && chunk_size <= limit,
+              "Invalid prompt prewarm geometry");
+  TORCH_CHECK(k_bytes > 0 && pe_bytes > 0 && k_bytes % 32 == 0 && pe_bytes % 32 == 0 &&
+                  k_bytes <= 16384 && pe_bytes <= 16384, "Invalid prompt prewarm plane widths");
+  const int32_t runs = metadata.size(0) - layers;
+  const uint32_t cores = direct_aiv_num(std::min(limit, runs * layers));
+  const c10::OptionalDeviceGuard guard(device_of(metadata));
+  const auto stream = c10_npu::getCurrentNPUStream().stream();
+  auto *packed = static_cast<uint8_t *>(metadata.data_ptr());
+  at_npu::native::OpCommand cmd;
+  cmd.Name("fused_prompt_prewarm");
+  cmd.SetCustomHandler([=]() -> int {
+    lmc::launch_prompt_prewarm(cores, stream, packed, layers, runs, chunks,
+                              chunk_size, k_bytes, pe_bytes);
+    return 0;
+  });
+  cmd.Run();
+}
+
 void sparse_graph_kv_transfer(
     const SparseDirectDestinationState &state,
     torch::Tensor &slots, torch::Tensor &selected, torch::Tensor &counts,

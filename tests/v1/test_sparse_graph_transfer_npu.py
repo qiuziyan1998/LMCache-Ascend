@@ -383,3 +383,112 @@ def test_one_capture_replays_live_topk_and_growing_cpu_history(
         torch.npu.synchronize()
         for obj in owners:
             obj.ref_count_down()
+
+
+@pytest.mark.parametrize("world,rank", [(1, 0), (4, 0), (4, 3)])
+@pytest.mark.parametrize("use_page_plan", [False, True])
+def test_fused_prompt_prewarm_plane_and_slot_parity(world, rank, use_page_plan):
+    """Exercise the real multilayer launch with registered host memory and fragmented HBM pages."""
+    from types import SimpleNamespace as NS
+
+    from lmcache.v1.memory_management import PinMemoryAllocator
+    from lmcache_ascend.v1.npu_connector.prompt_prewarm import try_fused_prompt_prewarm
+
+    helpers = Path(__file__).resolve().parents[2] / "benchmark/v1/kv_transfer"
+    sys.path.insert(0, str(helpers))
+    from load_benchmark_utils import (
+        build_chunk_ptrs_npu,
+        ensure_ascend_host_memory_registered,
+    )
+
+    ensure_ascend_host_memory_registered()
+    device = torch.device("npu:0")
+    torch.npu.set_device(device)
+    torch.empty(1, device=device)
+    chunk, page, tail = 256, 128, 101
+    logical = (chunk, chunk, chunk, tail)
+    total = sum(logical)
+    positions = [
+        p for p in range(total) if (p < page or p >= 288) and p // page % world == rank
+    ]
+    pages = [6, 1, 5, 0, 3, 2, 4]
+    slots = [pages[i // page] * page + i % page for i in range(len(positions))]
+    plan = None
+    if use_page_plan:
+        import numpy as np
+        from vllm_ascend.distributed.kv_transfer.sparse_offload.resident_sorted_cache import (
+            plan_fixed_prompt,
+            publish_fixed_prompt,
+        )
+
+        plan = plan_fixed_prompt(total, total, page + total - 288, page, world, rank, np.asarray(pages), 4096)
+        states = tuple(NS(generations=torch.full((2, 8), -1, dtype=torch.int64, device=device)) for _ in range(2))
+    dtype = torch.bfloat16
+    widths = (512, 64)
+    layout = NS(
+        prompt_prewarm_row_bytes=tuple(w * dtype.itemsize for w in widths),
+        num_layers=3,
+        kv_device=device,
+    )
+    connector = NS(_group_layouts={0: layout}, lmcache_chunk_size=chunk)
+    allocator = PinMemoryAllocator(16 * 1024 * 1024)
+    owners, caches, sources, expected, physical = [], [], [], [], []
+    try:
+        for layer in range(layout.num_layers):
+            # The final K plane has a different physical stride in each layer.
+            counts = (*logical[:-1], (chunk, tail, 133)[layer])
+            physical.append(counts)
+            chunks = []
+            by_plane = [[], []]
+            for chunk_id, count in enumerate(counts):
+                obj = allocator.allocate(torch.Size([count * sum(widths)]), dtype)
+                assert obj is not None and obj.tensor is not None
+                owners.append(obj)
+                data = obj.tensor.view(-1)
+                for plane, plane_data in enumerate(
+                    data.split([count * w for w in widths])
+                ):
+                    rows = plane_data.view(count, widths[plane])
+                    # Mix layer, row, column, plane; all values are exact in BF16.
+                    values = torch.arange(rows.numel()).view_as(rows)
+                    rows.copy_((values + chunk_id * 37 + layer * 11 + plane * 3) % 241)
+                    by_plane[plane].append(rows[: logical[chunk_id]])
+                chunks.append(data)
+            sources.append(NS(chunk_ptrs_npu=build_chunk_ptrs_npu(chunks, device)))
+            pair = tuple(
+                torch.full((len(pages), page, 1, w), -1, dtype=dtype, device=device)
+                for w in widths
+            )
+            caches.append(pair)
+            for plane, w in enumerate(widths):
+                result = torch.full((len(pages) * page, w), -1, dtype=dtype)
+                result[slots] = torch.cat(by_plane[plane])[positions]
+                expected.append(result)
+
+        source = NS(
+            layers=sources,
+            total_tokens=total,
+            validated_chunk_size=chunk,
+            chunk_token_counts=logical,
+            physical_chunk_token_counts=physical,
+            pointer_device=device,
+            owner_lease=None,
+        )
+        assert try_fused_prompt_prewarm(
+            connector, source, caches, () if use_page_plan else positions, () if use_page_plan else slots,
+            fixed_plan=plan,
+        )
+        if use_page_plan:
+            publish_fixed_prompt(states, 1, 17, plan.ranges)
+            for state in states:
+                assert state.generations.cpu().tolist() == [[-1] * 8, [-1, 17, *plan.ranges, -1]]
+        for actual, reference in zip(
+            (t for pair in caches for t in pair), expected, strict=True
+        ):
+            torch.testing.assert_close(
+                actual.view_as(reference).cpu(), reference, rtol=0, atol=0
+            )
+    finally:
+        torch.npu.synchronize()
+        for obj in owners:
+            obj.ref_count_down()

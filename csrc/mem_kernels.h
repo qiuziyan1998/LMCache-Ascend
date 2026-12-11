@@ -275,6 +275,10 @@ public:
 };
 
 // Capture one bounds-aware K/PE copy using replay-time device source tables.
+void fused_prompt_prewarm(const torch::Tensor &metadata, int64_t layers,
+                          int64_t chunks, int64_t chunk_size, int64_t k_bytes,
+                          int64_t pe_bytes);
+
 void sparse_graph_kv_transfer(
     const SparseDirectDestinationState &state,
     torch::Tensor &slots, torch::Tensor &selected, torch::Tensor &counts,

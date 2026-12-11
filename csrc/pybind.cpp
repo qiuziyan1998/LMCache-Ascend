@@ -549,6 +549,9 @@ PYBIND11_MODULE(c_ops, m) {
       .def(py::init<const torch::Tensor &, int32_t>(), py::arg("word"), py::arg("layer") = 0)
       .def("set_open", &SparsePrefetchGate::set_open)
       .def("set_limit", &SparsePrefetchGate::set_limit);
+  m.def("fused_prompt_prewarm", &fused_prompt_prewarm, py::arg("metadata"),
+        py::arg("layers"), py::arg("chunks"), py::arg("chunk_size"),
+        py::arg("k_bytes"), py::arg("pe_bytes"));
   m.def("sparse_graph_kv_transfer", &sparse_graph_kv_transfer,
         py::arg("destination_state"), py::arg("slots"), py::arg("selected"),
         py::arg("counts"), py::arg("ptrs"), py::arg("limits"), py::arg("chunk_size"),

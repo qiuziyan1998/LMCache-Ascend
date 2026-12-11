@@ -70,6 +70,7 @@ file(WRITE "${CMAKE_BINARY_DIR}/graph.txt" "${sources}\n${links}\n${installed}\n
     write("csrc/mindspore/CMakeLists.txt", "add_library(c_ops INTERFACE)\n")
     write("csrc/graph/CMakeLists.txt", source("csrc/graph/CMakeLists.txt"))
     write("csrc/graph/sparse_graph_kernel.cpp", "// configuration test\n")
+    write("csrc/graph/prompt_prewarm_kernel.cpp", "// configuration test\n")
     write("csrc/indexer_c8/kernel.cpp", "// configuration test\n")
     for name in ("CMakeLists.txt", "npu_lib.cmake"):
         write(
@@ -118,7 +119,7 @@ endfunction()
     assert result.returncode == 0, result.stdout + result.stderr
     lines = (tmp_path / "build/graph.txt").read_text().splitlines()
     sources = lines[0].split(";")
-    assert len(sources) == (5 if mindspore else 7)
+    assert len(sources) == (5 if mindspore else 8)
     for bucket in buckets:
         assert any(path.endswith(f"kernels/{bucket}existing.cpp") for path in sources)
     assert (
@@ -126,6 +127,7 @@ endfunction()
         is not mindspore
     )
     assert any(path.endswith("csrc/graph/sparse_graph_kernel.cpp") for path in sources) is not mindspore
+    assert any(path.endswith("graph/prompt_prewarm_kernel.cpp") for path in sources) is not mindspore
     assert "cache_kernels" in lines[1].split(";")
     assert "cache_kernels" in lines[2].split(";")
     assert "indexer_c8_kernels" not in "\n".join(lines)

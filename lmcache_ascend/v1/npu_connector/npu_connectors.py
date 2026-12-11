@@ -1537,6 +1537,7 @@ class _GroupLayout:
         "kv_format",
         "k_hidden_dims",
         "v_hidden_dims",
+        "prompt_prewarm_row_bytes",
         "dsa_hidden_dims",
         "kv_lora_rank",
         "qk_rope_head_dim",
@@ -1564,6 +1565,7 @@ class _GroupLayout:
         self.kv_format: KVCacheFormat = KVCacheFormat.UNDEFINED
         self.k_hidden_dims: int = 0
         self.v_hidden_dims: int = 0
+        self.prompt_prewarm_row_bytes: Optional[tuple[int, int]] = None
         self.dsa_hidden_dims: int = 0
         self.kv_lora_rank: int = 0
         self.qk_rope_head_dim: int = 0
@@ -7411,6 +7413,13 @@ class VLLMPagedMemLayerwiseNPUConnector(VLLMPagedMemLayerwiseGPUConnector):
                     }
                     for tensor in layer_tensors
                 ]
+                if (
+                    layout.kv_format == KVCacheFormat.MLA_LATENT
+                    and layer_tensors[0].dtype in (torch.float16, torch.bfloat16)
+                ):
+                    row_bytes = (planes[0]["token_bytes"], planes[1]["token_bytes"])
+                    if all(0 < size <= 16384 and size % 32 == 0 for size in row_bytes):
+                        layout.prompt_prewarm_row_bytes = row_bytes
                 payload = {
                     "format": layout.kv_format.name,
                     "layers": layout.num_layers,

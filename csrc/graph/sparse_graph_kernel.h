@@ -18,4 +18,8 @@ void launch_sparse_graph_piece(
     int32_t chunk_size, int32_t chunks_per_request, int32_t requests,
     int32_t row_width, int32_t count_stride, int32_t k_bytes,
     int32_t pe_bytes, int64_t destination_slots, int32_t piece, int32_t pieces, uint8_t *plan = nullptr);
+
+void launch_prompt_prewarm(uint32_t cores, void *stream, uint8_t *metadata,
+                          int32_t layers, int32_t runs, int32_t chunks,
+                          int32_t chunk_size, int32_t k_bytes, int32_t pe_bytes);
 } // namespace lmc
