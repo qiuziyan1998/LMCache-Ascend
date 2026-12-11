@@ -345,10 +345,7 @@ def test_resident_connector_registers_logical_capacity_and_storage_dtype(c8):
     assert layout.layer_token_bytes == ((130,) if c8 else (256,))
     assert layout.storage_dtype == (torch.uint8 if c8 else torch.bfloat16)
     assert len(layout.resident_maps_device) == 1
-    logical = torch.arange(6)
-    coeff = torch.tensor(fields)
-    expected = (coeff[:, logical % 2, 0] + logical // 2 * coeff[:, logical % 2, 1]).int()
-    assert layout.resident_maps_device[0].dtype == torch.int32
-    assert torch.equal(layout.resident_maps_device[0], expected)
+    assert layout.resident_maps_device[0].dtype == torch.int64
+    assert torch.equal(layout.resident_maps_device[0], torch.tensor(fields))
     packet = torch.empty(7 * (130 if c8 else 128), dtype=layout.storage_dtype)
     assert conn._lmc_plane_num_tokens(packet, 1, 0) == 7

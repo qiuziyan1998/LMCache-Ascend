@@ -449,9 +449,11 @@ def test_legacy_source_to_paired_bank_destination_preserves_wire_bytes(
 
 
 @pytest.mark.parametrize("layerwise", [False, True])
-@pytest.mark.parametrize("shared_map", [False, True])
+@pytest.mark.parametrize(
+    "map_format", ["coefficients", "legacy_dense", "shared_template"]
+)
 def test_resident_borrowed_pages_restore_dense_wire_bytes(
-    connector, layerwise, shared_map, monkeypatch
+    connector, layerwise, map_format, monkeypatch
 ):
     # Load just the native-page CPU planner, without importing the NPU runtime.
     import importlib.util
@@ -471,14 +473,21 @@ def test_resident_borrowed_pages_restore_dense_wire_bytes(
     layout.layer_slot_factors = (1, 1)
     fields = ((((0, 4), (1, 4)), ((0, 8), (3, 8))), (((0, 3), (1, 3)),))
     layout.resident_addressing = SimpleNamespace(logical_blocks=6, layers=fields)
-    if shared_map:
-        table = torch.tensor([[0, 1, 4, 5, 8, 9], [0, 3, 8, 11, 16, 19],
-                              [0, 1, 3, 4, 6, 7]], dtype=torch.int32)
-        layout.resident_addressing.lookup = SimpleNamespace(host=table, on_device=lambda _: table)
-    native_map, layout.resident_maps_cpu, layout.resident_plane_indices = planner.bind_resident_maps(
-        layout.resident_addressing, "cpu"
+    template = torch.tensor([*fields[0], *fields[1]], dtype=torch.int64)
+    if map_format != "coefficients":
+        table = template
+        if map_format == "legacy_dense":
+            logical = torch.arange(6)
+            entries = template[:, logical % 2]
+            table = (entries[:, :, 0] + logical // 2 * entries[:, :, 1]).int()
+        layout.resident_addressing.lookup = SimpleNamespace(
+            host=table, on_device=lambda _: table
+        )
+    native_map, layout.resident_maps_cpu, layout.resident_plane_indices = (
+        planner.bind_resident_maps(layout.resident_addressing, "cpu")
     )
-    if shared_map:
+    assert torch.equal(native_map, template)
+    if map_format == "shared_template":
         assert native_map is table
     shapes = ((10, 128, torch.int8), (20, 1, torch.float16), (8, 128, torch.bfloat16))
     planes = [
@@ -486,8 +495,9 @@ def test_resident_borrowed_pages_restore_dense_wire_bytes(
         for pages, dim, dtype in shapes
     ]
     caches = [(planes[0], planes[1]), (planes[2],)]
-    slots = torch.tensor(
-        [2 * 128 + 126, 2 * 128 + 127, 3 * 128, 3 * 128 + 1, 4 * 128 + 47, 5 * 128 + 53]
+    # Cross both a consecutive child run and a parent boundary, with partial pages.
+    slots = torch.cat(
+        (torch.arange(2 * 128 + 126, 5 * 128 + 8), torch.tensor([5 * 128 + 53]))
     )
     inputs = [
         torch.arange(len(slots) * dim).reshape(len(slots), 1, dim).to(dtype)
