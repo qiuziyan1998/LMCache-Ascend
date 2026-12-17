@@ -1022,7 +1022,9 @@ void sparse_graph_kv_transfer(
           static_cast<int32_t>(chunk_size), chunks_per_request, static_cast<int32_t>(requests), row_width,
           count_stride, static_cast<int32_t>(k_bytes), static_cast<int32_t>(pe_bytes), shard_rows,
           static_cast<int32_t>(tp_rank), static_cast<int32_t>(pieces), nullptr, true);
-      return aclrtValueWrite(ready, 1, 0, stream);
+      // The torch_npu ACL headers here may omit stream-value APIs. Use
+      // the toolkit-compiled wrapper on the same stream as sfa_copy_tp.
+      return lmc::write_prefetch_gate(ready, 1, stream);
     }
 #endif
     return lmc::submit_sparse_graph_pieces(stream, gate, static_cast<int32_t>(pieces), [&](int32_t piece) {
