@@ -57,6 +57,13 @@ static void verify(int world, int trial) {
     for (int r = 0; r < world; ++r) {
       assert(plan_tp_ring(rows, runs, layout, ids.data(), header.data(), n, width, k, pe, r, world, total, (n+1)*slots));
       assert(rows.size() == size_t(loads[r]) && runs.size() == expected_runs && runs.size() <= 2 * n);
+      assert(retry_indexer_rows(header.data(), n, r, world) == loads[r]);
+      TpRowLog trace;
+      trace.publish(total, rows.size(), false);
+      uint32_t logical, local;
+      bool fallback;
+      assert(trace.read(1, logical, local, fallback) && !fallback);
+      assert(logical == total && local == rows.size());
       assert(layout.bytes[r] == (loads[r] ? loads[r] * (k + pe) : 64));
       assert(layout.offsets[world-1] + layout.bytes[world-1] == wire.size());
       size_t pos = 0;
@@ -131,6 +138,18 @@ static void check_owners(const std::vector<int> &counts, int world) {
 }
 
 int main() {
+  TpRowLog history;
+  uint32_t total, assigned;
+  bool fallback;
+  assert(!history.read(1, total, assigned, fallback));
+  for (uint32_t r = 1; r <= 80; ++r) {
+    history.publish(r * 4, r, r % 3 == 0);
+    if (r < 4) continue;
+    assert(history.read(r - 3, total, assigned, fallback));
+    assert(total == (r - 3) * 4 && assigned == r - 3 && fallback == (r % 3 == 0));
+  }
+  assert(!history.read(1, total, assigned, fallback));
+  assert(!history.read(81, total, assigned, fallback));
   check_owners({700, 300, 180, 100}, 4);
   check_owners(std::vector<int>(16, 80), 4);
   std::vector<int> skew(16, 32);

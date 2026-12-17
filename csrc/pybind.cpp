@@ -361,6 +361,10 @@ PYBIND11_MODULE(c_ops, m) {
       })
       .def("set_source_table", &Job::set_source_table)
       .def("set_pack_trace", &Job::set_pack_trace)
+#if LMC_HAS_SFA_TP_HCCL
+      .def("enable_tp_row_log", &Job::enable_tp_row_log)
+      .def("tp_rows", &Job::tp_rows)
+#endif
       .def("wait_layer", [](Job &j, int layer) {
         j.wait(reinterpret_cast<uintptr_t>(c10_npu::getCurrentNPUStream().stream()), layer);
       })

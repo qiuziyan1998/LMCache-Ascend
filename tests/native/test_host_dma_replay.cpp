@@ -117,6 +117,7 @@ int aclrtMemcpyBatchAsync(void **dst, size_t *cap, void **src, size_t *sizes, si
                   attrs->srcLoc.type == ACL_MEM_LOCATION_TYPE_DEVICE && attrs->srcLoc.id == 0);
   const auto direction = upload ? ACL_MEMCPY_HOST_TO_DEVICE :
       attrs->dstLoc.type == ACL_MEM_LOCATION_TYPE_DEVICE ? ACL_MEMCPY_DEVICE_TO_DEVICE : ACL_MEMCPY_DEVICE_TO_HOST;
+  assert(direction != ACL_MEMCPY_DEVICE_TO_DEVICE);
   *fail = SIZE_MAX;
   if (reject_batch) {
     // Exercise a partially submitted batch. The worker must publish only
@@ -568,6 +569,7 @@ static void tp_replays() {
     job.begin(stream, uintptr_t(ids), 4, uintptr_t(header), sources, 0, 0, true);
     for (int l = 0; l < layers; ++l) job.wait(stream, l);
     root.capture = false;
+    job.enable_tp_row_log();
     for (int trial = 0; trial < 32; ++trial) {
       const int count = trial % width;
       header[0] = count; header[1] = capacity - r - 1; header[2] = header[3] = 1; header[5] = capacity;
@@ -582,6 +584,9 @@ static void tp_replays() {
       for (auto &op : root.graph) root.add(op);
       root.drain();
       assert(!signal[0]);
+      const auto [logical, assigned, fallback] = job.tp_rows(trial + 1);
+      assert(logical == uint32_t(count) && assigned == uint32_t(r == 0 ? count : 0));
+      assert(fallback == (trial == 9));
       for (int j = 0; j < count; ++j) {
         int slot = 1 + (header[1] + j) % capacity;
         for (int l = 0; l < layers; ++l)

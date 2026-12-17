@@ -6,6 +6,7 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -15,6 +16,7 @@ class PackTeam;
 class PackTraceFile;
 #if LMC_HAS_SFA_TP_HCCL
 struct TpWire;
+class TpRowLog;
 // One ordered exchange per TP group. All captured shapes and layers share
 // one send packet, one receive buffer and one double-buffered CPU mailbox.
 class TpExchange {
@@ -86,6 +88,10 @@ public:
                         const std::vector<int64_t> &capacities, int k_bytes, int pe_bytes);
   void set_source_table(std::shared_ptr<SourceTable> table, std::vector<int> rows);
   void set_pack_trace(std::shared_ptr<PackTraceFile> file, const std::vector<int> &layer_ids);
+#if LMC_HAS_SFA_TP_HCCL
+  void enable_tp_row_log();
+  std::tuple<uint32_t, uint32_t, bool> tp_rows(uint32_t replay) const;
+#endif
   void wait(uintptr_t stream, int layer);
   std::vector<double> last_sample() const;
   std::vector<double> h2d_time_us() const;
@@ -108,6 +114,9 @@ private:
   bool diagnostics;
   struct PackTrace;
   std::unique_ptr<PackTrace> pack_trace;
+#if LMC_HAS_SFA_TP_HCCL
+  std::unique_ptr<TpRowLog> tp_log;
+#endif
   mutable std::mutex sample_mutex;
   struct Timing;
   std::unique_ptr<Timing> timing;

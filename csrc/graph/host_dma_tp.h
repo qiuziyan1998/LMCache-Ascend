@@ -2,8 +2,49 @@
 #pragma once
 #include "host_dma_direct.h"
 #include "tp_request_plan.h"
+#include <array>
+#include <atomic>
 
 namespace lmc::host_dma {
+// One writer (the DMA job) and one asynchronous log reader. Both counters
+// carry the replay number so a delayed reader never reports another replay.
+class TpRowLog {
+  struct Slot {
+    std::atomic<uint64_t> logical{0}, assigned{0};
+  };
+  std::array<Slot, 16> slots{};  // Logger permits four outstanding live forwards.
+  uint32_t next = 0;
+public:
+  void publish(uint32_t total, uint32_t local, bool fallback) {
+    auto &slot = slots[next % slots.size()];
+    const auto tag = uint64_t(++next) << 32;
+    slot.logical.store(tag | total, std::memory_order_relaxed);
+    slot.assigned.store(tag | (uint64_t(local) << 1) | fallback, std::memory_order_release);
+  }
+
+  bool read(uint32_t replay, uint32_t &total, uint32_t &local, bool &fallback) const {
+    const auto &slot = slots[(replay - 1) % slots.size()];
+    const auto assigned = slot.assigned.load(std::memory_order_acquire);
+    const auto logical = slot.logical.load(std::memory_order_relaxed);
+    if (!replay || (assigned >> 32) != replay || (logical >> 32) != replay) return false;
+    total = uint32_t(logical);
+    local = uint32_t(assigned) >> 1;
+    fallback = assigned & 1;
+    return true;
+  }
+};
+
+// Only a divergent group skips plan_tp_ring. Its indexer already fetched
+// the assigned shard before the retry, so include those extra host reads.
+inline int retry_indexer_rows(const int32_t *headers, int lanes, int rank, int world) {
+  TpRequestPlan plan;
+  plan.size = 0;
+  for (int i = 0; i < lanes; ++i) plan.add(i, headers[i * ring_header_stride]);
+  plan.sort(world);
+  for (int i = 0; i < plan.size; ++i) plan.assign(i, world);
+  return plan.load[rank];
+}
+
 struct TpWire {
   uint64_t bytes[kTpMaxRanks], offsets[kTpMaxRanks];
   bool uniform;

@@ -53,7 +53,11 @@ struct Timer {
   Timer(const Timer &) = delete;
   Timer &operator=(const Timer &) = delete;
 };
-template <bool Local = false>
+size_t submit_ranges(DirectBatch &batch, aclrtStream stream, aclrtMemcpyKind kind) {
+  for (size_t i = 0; i < batch.sizes.size(); ++i)
+    check(aclrtMemcpyAsync(batch.dst[i], batch.sizes[i], batch.src[i], batch.sizes[i], kind, stream), "direct KV copy");
+  return batch.sizes.size();
+}
 size_t submit_direct(DirectBatch &batch, aclrtStream stream, int32_t device, bool &batch_supported) {
   if (batch.src.empty()) return 0;
   size_t calls = 0;
@@ -61,10 +65,6 @@ size_t submit_direct(DirectBatch &batch, aclrtStream stream, int32_t device, boo
   if (batch_supported && batch.sizes.size() > 1) {
     aclrtMemcpyBatchAttr attr{};
     attr.srcLoc.type = ACL_MEM_LOCATION_TYPE_HOST;
-    if constexpr (Local) {
-      attr.srcLoc.type = ACL_MEM_LOCATION_TYPE_DEVICE;
-      attr.srcLoc.id = static_cast<uint32_t>(device);
-    }
     attr.dstLoc.type = ACL_MEM_LOCATION_TYPE_DEVICE;
     attr.dstLoc.id = static_cast<uint32_t>(device);
     size_t first = 0, failed = SIZE_MAX;
@@ -80,10 +80,7 @@ size_t submit_direct(DirectBatch &batch, aclrtStream stream, int32_t device, boo
     batch_supported = false;
   }
 #endif
-  for (size_t i = 0; i < batch.sizes.size(); ++i)
-    check(aclrtMemcpyAsync(batch.dst[i], batch.sizes[i], batch.src[i], batch.sizes[i],
-                           Local ? ACL_MEMCPY_DEVICE_TO_DEVICE : ACL_MEMCPY_HOST_TO_DEVICE, stream), "direct KV copy");
-  return calls + batch.sizes.size();
+  return calls + submit_ranges(batch, stream, ACL_MEMCPY_HOST_TO_DEVICE);
 }
 } // namespace
 #if LMC_HAS_SFA_TP_HCCL
@@ -283,7 +280,6 @@ struct Arena::Impl {
   std::shared_ptr<TpExchange> tp;
   std::vector<TpRun> tp_runs;
   TpWire tp_wire;
-  bool local_batch_supported = true;
 #endif
   std::vector<uint8_t> valid;
   std::vector<DirectBatch> batches;
@@ -466,6 +462,21 @@ void Job::set_pack_trace(std::shared_ptr<PackTraceFile> file, const std::vector<
   pack_trace = std::move(trace);
 }
 
+#if LMC_HAS_SFA_TP_HCCL
+void Job::enable_tp_row_log() {
+  if (!arena->impl->tp || tp_log) throw std::logic_error("expected a new TP row log per graph job");
+  tp_log = std::make_unique<TpRowLog>();
+}
+
+std::tuple<uint32_t, uint32_t, bool> Job::tp_rows(uint32_t replay) const {
+  uint32_t logical, assigned;
+  bool fallback;
+  if (!tp_log || !tp_log->read(replay, logical, assigned, fallback))
+    throw std::runtime_error("TP row sample missing for this graph replay");
+  return {logical, assigned, fallback};
+}
+#endif
+
 Job::~Job() {
   auto &s = *arena->impl;
   std::unique_lock<std::mutex> lock(s.mutex);
@@ -550,6 +561,12 @@ void Job::run(int64_t notified_ns) {
       static std::atomic_flag reported = ATOMIC_FLAG_INIT;
       if (!reported.test_and_set())
         std::fprintf(stderr, "SFA TP miss IDs differ across ranks; using local ring DMA for this group\n");
+    }
+    if (tp_log) {
+      // Record once per group, before even an empty group can publish ready.
+      // Empty ranks contribute a 64-byte HCCL placeholder, not a KV row.
+      const size_t local = exchange ? s.rows.size() : retry_indexer_rows(counts, lanes, tp.rank, tp.world);
+      tp_log->publish(total, local, !exchange);
     }
   }
 #endif
@@ -667,7 +684,8 @@ void Job::run(int64_t notified_ns) {
         }
         if (shard_bytes) {
           s.tp->gather(s.tp_wire, stream);
-          submit_direct<true>(s.batches[i], stream, s.device, s.local_batch_supported);
+          // CANN 8.5.1 batch copies are H2D/D2H only. A gathered packet is already on device.
+          submit_ranges(s.batches[i], stream, ACL_MEMCPY_DEVICE_TO_DEVICE);
         }
       } else
 #endif
