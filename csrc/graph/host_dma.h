@@ -24,10 +24,17 @@ private:
 };
 class Arena {
 public:
+  // Each stream publishes its own layer counter on a separate cache line.
+  static constexpr size_t ready_stride = 64;
+  static constexpr int max_streams = 8;
+  static constexpr bool valid_stream_count(int n) {
+    return n == 1 || n == 2 || n == 4 || n == max_streams;
+  }
   Arena(int lanes, int width, int layers, int k_bytes, int pe_bytes,
-        uintptr_t stage, uintptr_t ready_word);
+        uintptr_t stage, uintptr_t ready_word, int streams = 1);
   ~Arena();
   int stream_id() const;
+  std::vector<int> stream_ids() const;
   Arena(const Arena &) = delete;
   Arena &operator=(const Arena &) = delete;
 private:

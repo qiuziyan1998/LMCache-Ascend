@@ -218,9 +218,12 @@ class HostDmaSourceTable:
 class HostDmaPool:
     """Reuse packing arenas across groups ordered on the worker's graph-side FIFO."""
 
-    def __init__(self, pack_threads=4, *, ring=False):
+    def __init__(self, pack_threads=4, *, ring=False, dma_streams=1):
         if pack_threads < 1:
             raise ValueError("host DMA pack thread count must be positive")
+        if dma_streams not in (1, 2, 4, 8) or (dma_streams != 1 and not ring):
+            raise ValueError("Only ring DMA supports multiple streams (1, 2, 4 or 8)")
+        self.dma_streams = dma_streams
         available = (
             len(os.sched_getaffinity(0))
             if hasattr(os, "sched_getaffinity")
@@ -365,10 +368,13 @@ class HostDmaPool:
                 dtype=torch.uint8,
                 device=device,
             )
-            words = torch.empty(1, dtype=torch.int64, device=device)
-            arena = c_ops.HostDmaArena(
-                capacity, width, layer_capacity, *sizes, stage, words
-            )
+            # Native workers publish one 64-byte-aligned progress word per stream.
+            streams = self.dma_streams
+            if streams > 1 and not hasattr(c_ops.HostDmaArena, "stream_ids"):
+                raise RuntimeError("Rebuild LMCache-Ascend for multi-stream ring DMA")
+            words = torch.empty(1 if streams == 1 else 8 * streams, dtype=torch.int64, device=device)
+            args = (capacity, width, layer_capacity, *sizes, stage, words)
+            arena = c_ops.HostDmaArena(*args) if streams == 1 else c_ops.HostDmaArena(*args, streams)
             self.arenas[key] = (stage, words, arena)
         team = None if single_thread_pack else self.pack_team
         group = HostDmaGroup(

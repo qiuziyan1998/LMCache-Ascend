@@ -110,6 +110,32 @@ def test_host_dma_pool_shares_helpers_and_obeys_rank_affinity(
         host_dma_module.HostDmaPool(0)
 
 
+@pytest.mark.parametrize("streams", [1, 2, 4, 8])
+def test_host_dma_ring_streams_share_packets_and_have_separate_flags(host_dma_module, monkeypatch, streams):
+    native = Mock()
+    monkeypatch.setitem(sys.modules, "lmcache_ascend", SimpleNamespace(c_ops=native))
+    monkeypatch.delenv("LMCACHE_ASCEND_SFA_HOST_PACK_TRACE_DIR", raising=False)
+    edge = SimpleNamespace(
+        stream=object(),
+        transfer=Mock(request_capacity=16, host_dma_lanes=torch.empty(16)),
+        destinations=tuple(torch.empty(1, 2, 1, d) for d in (512, 64)),
+    )
+    pool = host_dma_module.HostDmaPool(1, ring=True, dma_streams=streams)
+    first = pool.group((edge,) * 3, 4096, direct=True)
+    second = pool.group((edge,) * 3, 4096, direct=True)
+    assert first.storage is second.storage and native.HostDmaArena.call_count == 1
+    args = native.HostDmaArena.call_args.args
+    assert args[:3] == (16, 4096, 3) and args[5].numel() == 0
+    assert args[6].numel() >= 1 + (streams - 1) * 8
+    assert args[7:] == (() if streams == 1 else (streams,))
+
+
+@pytest.mark.parametrize("ring,streams", [(False, 4), (True, 0), (True, 3), (True, 16)])
+def test_host_dma_rejects_invalid_counts_before_capture(host_dma_module, ring, streams):
+    with pytest.raises(ValueError, match="ring DMA"):
+        host_dma_module.HostDmaPool(1, ring=ring, dma_streams=streams)
+
+
 @pytest.mark.parametrize("ring,rank,enabled", [(True, 0, True), (True, 1, True), (True, 2, False), (False, 1, False)])
 def test_host_pack_trace_is_rank_local_and_keeps_graph_diagnostics_off(
     host_dma_module, monkeypatch, tmp_path, ring, rank, enabled

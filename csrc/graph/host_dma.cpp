@@ -5,6 +5,7 @@
 #include "host_dma_pack_trace.h"
 #include "host_dma_direct.h"
 #include <acl/acl_rt.h>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -103,8 +104,9 @@ void SourceTable::publish(uintptr_t stream, const int64_t *values, size_t count)
 }
 
 struct Job::Timing {
-  explicit Timing(int layers) : begin(layers), end(layers) {}
+  explicit Timing(int slots) : begin(slots), end(slots) {}
   std::vector<Timer> begin, end;
+  int active = 1;
 };
 
 PackTraceFile::PackTraceFile(const std::string &path) : file_(std::fopen(path.c_str(), "wb")) {
@@ -146,12 +148,14 @@ struct Arena::Impl {
   std::vector<Pinned> packets;
   std::vector<Row> rows;
   std::vector<RingRange> ring_ranges;
+  std::vector<RingQueue> ring_queues;
   std::vector<uint8_t> valid;
   std::vector<DirectBatch> batches;
   int32_t device = 0;
   bool batch_supported = true;
   aclrtContext context = nullptr;
-  aclrtStream dma = nullptr;
+  const int streams;
+  std::array<aclrtStream, Arena::max_streams> dma{};
   std::thread worker;
   std::mutex mutex;
   std::condition_variable wake;
@@ -160,11 +164,17 @@ struct Arena::Impl {
   Job *active = nullptr;
   bool stopped = false;
 
-  Impl(int lanes, int width, int layers, int k, int pe, uintptr_t data, uintptr_t ready)
+  void *ready_at(int stream) const {
+    return static_cast<uint8_t *>(ready_word) + stream * Arena::ready_stride;
+  }
+  void destroy_streams() {
+    for (auto stream : dma) if (stream) aclrtDestroyStream(stream);
+  }
+  Impl(int lanes, int width, int layers, int k, int pe, uintptr_t data, uintptr_t ready, int stream_count)
       : max_lanes(lanes), max_width(width), max_layers(layers), k_bytes(k), pe_bytes(pe),
         stage(reinterpret_cast<void *>(data)), ready_word(reinterpret_cast<void *>(ready)),
         stage_size(0), table_stride(0),
-        packets(layers) {
+        packets(layers), streams(stream_count) {
     if (!ready || k <= 0 || pe <= 0 || k % 32 || pe % 32 ||
         (!data && (k % 64 || pe % 64)) ||
         lanes < 1 || width < 1 || layers < 1 || int64_t(lanes) * width >= INT32_MAX / 8 ||
@@ -180,14 +190,22 @@ struct Arena::Impl {
       stage_size = n * (k + pe);
       slots.allocate(n * sizeof(int64_t));
       valid.resize(n);
-      batches.resize(layers);
+      batches.resize(layers * streams);
+      // Each request contributes at most two runs with two descriptors each.
+      ring_ranges.reserve(2 * lanes);
+      if (streams > 1) {
+        ring_queues.resize(streams);
+        for (auto &q : ring_queues) q.ranges.reserve(2 * lanes);
+      }
+      for (auto &batch : batches) batch.reserve(4 * lanes);
       check(aclrtGetDevice(&device), "get DMA destination device");
     }
     for (auto &p : packets) p.allocate(stage_size);
     rows.reserve(n);
     check(aclrtGetCurrentContext(&context), "get context");
-    check(aclrtCreateStream(&dma), "create DMA stream");
     try {
+      for (int q = 0; q < streams; ++q)
+        check(aclrtCreateStream(&dma[q]), "create DMA stream");
       std::promise<aclError> initialized;
       auto result = initialized.get_future();
       worker = std::thread([this, init = std::move(initialized)]() mutable {
@@ -219,7 +237,7 @@ struct Arena::Impl {
       check(result.get(), "set worker context");
     } catch (...) {
       if (worker.joinable()) worker.join();
-      aclrtDestroyStream(dma);
+      destroy_streams();
       throw;
     }
   }
@@ -227,7 +245,7 @@ struct Arena::Impl {
     { std::lock_guard<std::mutex> lock(mutex); stopped = true; }
     wake.notify_one();
     if (worker.joinable()) worker.join();
-    if (dma) aclrtDestroyStream(dma);
+    destroy_streams();
   }
   void *table(int layer) const {
     return static_cast<uint8_t *>(tables.ptr) + layer * table_stride;
@@ -235,15 +253,23 @@ struct Arena::Impl {
 };
 
 Arena::Arena(int lanes, int width, int layers, int k, int pe, uintptr_t stage,
-             uintptr_t ready) {
+             uintptr_t ready, int streams) {
   if (layers < 1 || layers > 64) throw std::invalid_argument("invalid host DMA layer count");
-  impl = std::make_unique<Impl>(lanes, width, layers, k, pe, stage, ready);
+  if (!valid_stream_count(streams) || (stage && streams != 1))
+    throw std::invalid_argument("ring DMA stream count must be 1, 2, 4 or 8; staged DMA uses one stream");
+  impl = std::make_unique<Impl>(lanes, width, layers, k, pe, stage, ready, streams);
 }
 Arena::~Arena() = default;
 int Arena::stream_id() const {
   int32_t id;
-  check(aclrtStreamGetId(impl->dma, &id), "get DMA stream ID");
+  check(aclrtStreamGetId(impl->dma[0], &id), "get DMA stream ID");
   return id;
+}
+std::vector<int> Arena::stream_ids() const {
+  std::vector<int> result(impl->streams);
+  for (int q = 0; q < impl->streams; ++q)
+    check(aclrtStreamGetId(impl->dma[q], &result[q]), "get DMA stream ID");
+  return result;
 }
 Job::Job(std::shared_ptr<Arena> a, int n, int w, int l, bool stats, std::shared_ptr<PackTeam> team)
     : arena(std::move(a)), pack_team(std::move(team)), lanes(n), width(w), layers(l), diagnostics(stats),
@@ -252,7 +278,7 @@ Job::Job(std::shared_ptr<Arena> a, int n, int w, int l, bool stats, std::shared_
   auto &s = *arena->impl;
   if (n < 1 || n > s.max_lanes || w < 1 || w > s.max_width || l < 1 || l > s.max_layers)
     throw std::invalid_argument("host DMA job exceeds arena capacity");
-  if (diagnostics) timing = std::make_unique<Timing>(l);
+  if (diagnostics) timing = std::make_unique<Timing>(l * s.streams);
 }
 void Job::set_destinations(const std::vector<uintptr_t> &k, const std::vector<uintptr_t> &pe,
                            const std::vector<int64_t> &capacities, int k_bytes, int pe_bytes) {
@@ -315,7 +341,7 @@ void Job::begin(uintptr_t stream, uintptr_t selected, int bytes, uintptr_t count
   auto &s = *arena->impl;
   if ((bytes != 4 && bytes != 8) || !selected || !counts ||
       (source_table ? !tables.empty() : int(tables.size()) != layers) ||
-      (index_bytes && index_bytes != bytes) || (s.stage && slots) ||
+      (index_bytes && index_bytes != bytes) || (s.stage && slots) || (!circular && s.streams != 1) ||
       (circular && (s.stage || slots || bytes != 4 || dst_k.empty())) ||
       (!s.stage && !circular && (!slots || dst_k.empty() || (slot_width != 4 && slot_width != 8))) ||
       (index_bytes && (ring != circular || (circular && ring_device_ids != selected))) ||
@@ -331,7 +357,8 @@ void Job::begin(uintptr_t stream, uintptr_t selected, int bytes, uintptr_t count
   auto download = [&](void *dst, uintptr_t src, size_t n) {
     check(aclrtMemcpyAsync(dst, n, reinterpret_cast<void *>(src), n, ACL_MEMCPY_DEVICE_TO_HOST, st), "metadata D2H");
   };
-  check(aclrtValueWrite(s.ready_word, 0, 0, st), "reset ready");
+  for (int q = 0; q < s.streams; ++q)
+    check(aclrtValueWrite(s.ready_at(q), 0, 0, st), "reset ready");
   // One graph-side ID snapshot serves all shared layers on every replay.
   download(s.ids.ptr, selected, size_t(lanes) * width * bytes);
   if (diagnostics) check(aclrtValueWrite(s.ready_word, 0, 0, st), "mark end of miss-ID D2H");
@@ -349,13 +376,20 @@ void Job::run(int64_t notified_ns) {
   if (diagnostics) diagnostic_lock.lock();
   const int64_t start = diagnostics || pack_trace ? now_ns() : 0;
   auto counts = static_cast<const int32_t *>(s.counts.ptr);
+  int active = 1;
   if (ring) {
     if (!select_ring_rows(s.rows, s.ring_ranges, static_cast<const int32_t *>(s.ids.ptr), counts, lanes, width))
       throw std::runtime_error("invalid circular KV DMA header or source token");
     if (s.rows.empty() && !diagnostics) {
       // All consumers share these misses and wait for ready >= their layer.
-      check(aclrtValueWrite(s.ready_word, layers, 0, s.dma), "publish empty ring group");
+      for (int q = 0; q < s.streams; ++q)
+        check(aclrtValueWrite(s.ready_at(q), layers, 0, s.dma[q]), "publish empty ring group");
       return;
+    }
+    if (s.streams > 1) {
+      assign_ring_streams(s.ring_ranges, s.ring_queues);
+      // Positive counts fill queues from zero upwards.
+      active = std::max(1, std::min(s.streams, static_cast<int>(s.ring_ranges.size())));
     }
     if (diagnostics) downloaded_id_bytes = size_t(lanes) * width * sizeof(int32_t);
   } else if (index_bytes == 4)
@@ -368,6 +402,7 @@ void Job::run(int64_t notified_ns) {
   }
   int64_t before_pack = diagnostics ? now_ns() : 0;
   if (diagnostics) {
+    timing->active = active;
     sample[0] = (start - notified_ns) / 1000.;
     sample[1] = (before_pack - start) / 1000.;
   }
@@ -375,6 +410,7 @@ void Job::run(int64_t notified_ns) {
       ? std::atomic_load_explicit(&source_table->current_, std::memory_order_acquire) : nullptr;
   int64_t layer_begin = start;
   for (int i = 0; i < layers; ++i) {
+    const int base = i * s.streams;
     auto data = static_cast<uint8_t *>(s.packets[i].ptr);
     const auto *tables = snapshot ? snapshot->data() + size_t(source_rows[i]) * source_table->lanes
                                   : static_cast<const uintptr_t *>(s.table(i));
@@ -399,21 +435,25 @@ void Job::run(int64_t notified_ns) {
         packet = {size_t(n) * (s.k_bytes + s.pe_bytes), n, 1};
       }
       if (trace) trace->header.packed = now_ns();
-      auto &batch = s.batches[i];
       if (ring) {
         if (size_t(packet.rows) != s.rows.size())
           throw std::runtime_error("circular DMA encountered a missing source or an out-of-range destination");
-        batch.prepare_ring(s.ring_ranges, s.rows.size(), data, dst_k[i], dst_pe[i], s.k_bytes, s.pe_bytes);
-      } else if (!batch.prepare(s.rows, s.valid.data(), data, dst_k[i], dst_pe[i], s.k_bytes, s.pe_bytes))
-        throw std::runtime_error("conflicting host DMA rows for one physical scratch slot");
-      // A duplicate idempotent destination produces only one wire row.
-      packet.rows = static_cast<int>(batch.wire_rows);
-      packet.bytes = batch.wire_rows * (s.k_bytes + s.pe_bytes);
+        for (int q = 0; q < active; ++q) {
+          const auto &runs = s.streams == 1 ? s.ring_ranges : s.ring_queues[q].ranges;
+          s.batches[base + q].prepare_ring(runs, s.rows.size(), data, dst_k[i], dst_pe[i], s.k_bytes, s.pe_bytes);
+        }
+      } else {
+        auto &batch = s.batches[base];
+        if (!batch.prepare(s.rows, s.valid.data(), data, dst_k[i], dst_pe[i], s.k_bytes, s.pe_bytes))
+          throw std::runtime_error("conflicting host DMA rows for one physical scratch slot");
+        // A duplicate idempotent destination produces only one wire row.
+        packet.rows = static_cast<int>(batch.wire_rows);
+        packet.bytes = batch.wire_rows * (s.k_bytes + s.pe_bytes);
+      }
     }
     const int64_t packed = diagnostics ? now_ns() : 0;
-    if (timing) check(aclrtRecordEvent(timing->begin[i].event, s.dma), "time H2D begin");
-    const int64_t submit = diagnostics ? now_ns() : 0;
-    size_t calls = packet.rows ? 1 : 0;
+    int64_t submit_ns = 0;
+    size_t calls = 0;
     if (trace) {
       trace->header.rows = packet.rows;
       trace->header.bytes = packet.bytes;
@@ -421,28 +461,45 @@ void Job::run(int64_t notified_ns) {
       trace->header.submit = now_ns();
       trace->header.api_begin_epoch = epoch_ns();
     }
-    if (!s.stage) {
-      calls = submit_direct(s.batches[i], s.dma, s.device, s.batch_supported);
-    } else if (packet.rows) {
-      auto *dest = static_cast<uint8_t *>(s.stage) + i * s.stage_size;
-      check(aclrtMemcpyAsync(dest, s.stage_size, data, packet.bytes, ACL_MEMCPY_HOST_TO_DEVICE, s.dma), "KV H2D");
-    } else {
-      // A zero row count also invalidates any header left by the preceding replay.
-      check(aclrtValueWrite(static_cast<uint8_t *>(s.stage) + i * s.stage_size, 0, 0, s.dma), "publish empty packet");
+    for (int q = 0; q < active; ++q) {
+      auto stream = s.dma[q];
+      if (timing) check(aclrtRecordEvent(timing->begin[base + q].event, stream), "time H2D begin");
+      const int64_t submit = diagnostics ? now_ns() : 0;
+      if (!s.stage) {
+        calls += submit_direct(s.batches[base + q], stream, s.device, s.batch_supported);
+      } else if (packet.rows) {
+        auto *dest = static_cast<uint8_t *>(s.stage) + i * s.stage_size;
+        check(aclrtMemcpyAsync(dest, s.stage_size, data, packet.bytes, ACL_MEMCPY_HOST_TO_DEVICE, stream), "KV H2D");
+        ++calls;
+      } else {
+        // A zero row count also invalidates any header left by the preceding replay.
+        check(aclrtValueWrite(static_cast<uint8_t *>(s.stage) + i * s.stage_size, 0, 0, stream), "publish empty packet");
+      }
+      if (diagnostics) submit_ns += now_ns() - submit;
+      if (timing) check(aclrtRecordEvent(timing->end[base + q].event, stream), "time H2D end");
     }
     if (trace) trace->header.api_end_epoch = epoch_ns();
     if (diagnostics) {
       const auto p = 2 + 4 * i;
       sample[p] = (packed - before_pack) / 1000.;
-      sample[p + 1] = (now_ns() - submit) / 1000.;
+      sample[p + 1] = submit_ns / 1000.;
       sample[p + 2] = packet.rows;
       sample[p + 3] = packet.rows ? static_cast<double>(packet.bytes) : 0.;
       sample[2 + 4 * layers + i] = packet.threads;
-      ranges[i] = s.stage ? size_t(packet.rows != 0) : s.batches[i].sizes.size();
+      ranges[i] = s.stage ? size_t(packet.rows != 0) : 0;
+      if (!s.stage) {
+        for (int q = 0; q < active; ++q) ranges[i] += s.batches[base + q].sizes.size();
+      }
       submissions[i] = calls;
     }
-    if (timing) check(aclrtRecordEvent(timing->end[i].event, s.dma), "time H2D end");
-    check(aclrtValueWrite(s.ready_word, i + 1, 0, s.dma), "publish layer");
+    for (int q = 0; q < active; ++q)
+      check(aclrtValueWrite(s.ready_at(q), i + 1, 0, s.dma[q]), "publish layer");
+    // Release unused queues once for the group, after the first H2Ds are
+    // in flight so idle queues never delay the first batch submission.
+    if (i == 0) {
+      for (int q = active; q < s.streams; ++q)
+        check(aclrtValueWrite(s.ready_at(q), layers, 0, s.dma[q]), "publish idle DMA stream");
+    }
     if (trace) layer_begin = now_ns();
     if (diagnostics) before_pack = now_ns();
   }
@@ -452,8 +509,10 @@ void Job::run(int64_t notified_ns) {
 void Job::wait(uintptr_t stream, int layer) {
   if (layer < 0 || layer >= layers) throw std::invalid_argument("invalid host DMA layer");
   // The producer may already have filled B and C before A is scheduled.
-  check(aclrtValueWait(arena->impl->ready_word, layer + 1, ACL_STREAM_WAIT_VALUE_GEQ,
-                       reinterpret_cast<aclrtStream>(stream)), "wait for layer");
+  auto &s = *arena->impl;
+  for (int q = 0; q < s.streams; ++q)
+    check(aclrtValueWait(s.ready_at(q), layer + 1, ACL_STREAM_WAIT_VALUE_GEQ,
+                         reinterpret_cast<aclrtStream>(stream)), "wait for layer");
 }
 std::vector<double> Job::last_sample() const {
   // Reader is a benchmark, after graph completion. Acquire/release the sample
@@ -479,9 +538,18 @@ std::vector<double> Job::h2d_time_us() const {
   if (!timing) return values;
   std::lock_guard<std::mutex> lock(sample_mutex);
   for (int i = 0; i < layers; ++i) {
-    float ms;
-    check(aclrtEventElapsedTime(&ms, timing->begin[i].event, timing->end[i].event), "read H2D device events");
-    values.push_back(sample[2 + 4*i + 2] ? ms * 1000. : 0.);
+    // Same-stream events only. This is the slowest stream's elapsed DMA
+    // time, not the sum of overlapping copies or the consumer's wall time.
+    double longest = 0;
+    if (sample[2 + 4*i + 2]) {
+      for (int q = 0; q < timing->active; ++q) {
+        const int slot = i * arena->impl->streams + q;
+        float ms;
+        check(aclrtEventElapsedTime(&ms, timing->begin[slot].event, timing->end[slot].event), "read H2D device events");
+        longest = std::max(longest, ms * 1000.);
+      }
+    }
+    values.push_back(longest);
   }
   return values;
 }

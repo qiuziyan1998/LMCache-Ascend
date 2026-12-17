@@ -35,18 +35,47 @@ inline bool select_ring_rows(std::vector<Row> &rows, std::vector<RingRange> &ran
   return true;
 }
 
+struct RingQueue {
+  int rows = 0;
+  std::vector<RingRange> ranges;
+};
+
+// Assign whole ring runs once per indexer. Only the descriptors are reordered:
+// first still addresses the original packed K and PE planes for every layer.
+inline void assign_ring_streams(std::vector<RingRange> &ranges, std::vector<RingQueue> &queues) {
+  for (auto &queue : queues) {
+    queue.ranges.clear();
+    queue.rows = 0;
+  }
+  std::sort(ranges.begin(), ranges.end(), [](const RingRange &a, const RingRange &b) {
+    return a.count == b.count ? a.first < b.first : a.count > b.count;
+  });
+  for (const auto &r : ranges) {
+    auto lightest = std::min_element(queues.begin(), queues.end(),
+                                    [](const auto &a, const auto &b) { return a.rows < b.rows; });
+    lightest->ranges.push_back(r);
+    lightest->rows += r.count;
+  }
+}
+
 struct DirectBatch {
   std::vector<void *> src, dst;
   std::vector<size_t> sizes;
   size_t wire_rows = 0;
+  void reserve(size_t descriptors) {
+    src.reserve(descriptors);
+    dst.reserve(descriptors);
+    sizes.reserve(descriptors);
+  }
   void prepare_ring(const std::vector<RingRange> &ranges, size_t rows, uint8_t *packed,
                     uintptr_t dst_k, uintptr_t dst_pe, int k_bytes, int pe_bytes) {
     src.clear();
     dst.clear();
     sizes.clear();
-    wire_rows = rows;
+    wire_rows = 0;
     auto *pe = packed + rows * k_bytes;
     for (const auto &r : ranges) {
+      wire_rows += r.count;
       src.push_back(packed + r.first * k_bytes);
       dst.push_back(reinterpret_cast<void *>(dst_k + size_t(r.slot) * k_bytes));
       sizes.push_back(size_t(r.count) * k_bytes);

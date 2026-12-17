@@ -91,6 +91,7 @@ void check_ring(int capacity) {
   std::vector<RingRange> ranges;
   DirectBatch batch;
   for (int step=0; step<24; ++step) {
+    const auto prior_k = expected_k, prior_pe = expected_pe;
     int expected_ranges=0, transferred=0;
     for (int r=0; r<lanes; ++r) {
       int *h=&header[r*ring_header_stride];
@@ -111,17 +112,50 @@ void check_ring(int capacity) {
     assert(ranges.size()==size_t(expected_ranges) && rows.size()==size_t(transferred));
     assert(pack_planes_range(packed.data(),packed.data()+rows.size()*k,valid.data(),rows,0,
                              rows.size(),tables.data(),k,pe,cap)==transferred);
-    batch.prepare_ring(ranges,rows.size(),packed.data(),(uintptr_t)dstk.data(),(uintptr_t)dstpe.data(),k,pe);
-    assert(batch.sizes.size()==size_t(2*expected_ranges));
-    for (size_t i=batch.sizes.size(); i-- > 0;) std::memcpy(batch.dst[i],batch.src[i],batch.sizes[i]);
-    assert(dstk==expected_k && dstpe==expected_pe);
+    for (int streams : {1, 2, 4, 8}) {
+      dstk = prior_k;
+      dstpe = prior_pe;
+      std::vector<RingQueue> queues(streams);
+      if (streams == 1) queues[0].ranges = ranges;
+      else assign_ring_streams(ranges, queues);
+      size_t descriptors = 0, rows_sent = 0;
+      for (const auto &queue : queues) {
+        batch.prepare_ring(queue.ranges, rows.size(), packed.data(), (uintptr_t)dstk.data(),
+                           (uintptr_t)dstpe.data(), k, pe);
+        descriptors += batch.sizes.size();
+        rows_sent += batch.wire_rows;
+        if (streams > 1) assert(batch.wire_rows == size_t(queue.rows));
+        for (size_t i=batch.sizes.size(); i-- > 0;) std::memcpy(batch.dst[i],batch.src[i],batch.sizes[i]);
+      }
+      assert(descriptors == size_t(2*expected_ranges) && rows_sent == rows.size());
+      assert(dstk == expected_k && dstpe == expected_pe);
+    }
   }
   header[0]=width+1;
   assert(!select_ring_rows(rows,ranges,ids.data(),header.data(),lanes,width));
 }
 
+void check_assignment() {
+  std::vector<RingQueue> queues(4);
+  std::vector<RingRange> ranges;
+  for (int count : {150, 300, 50, 200, 500, 400, 100, 180})
+    ranges.push_back({ranges.size(), int64_t(100 + ranges.size()), count});
+  assign_ring_streams(ranges, queues);
+  assert(queues[0].rows == 500 && queues[1].rows == 450 && queues[2].rows == 450 && queues[3].rows == 480);
+  // Even a run larger than the other three queues combined remains intact.
+  ranges = {{0, 123, 4096}, {4096, 7000, 1}};
+  assign_ring_streams(ranges, queues);
+  assert(queues[0].ranges.size() == 1 && queues[0].ranges[0].count == 4096);
+  assert(queues[1].rows == 1 && queues[2].ranges.empty() && queues[3].ranges.empty());
+  ranges.clear();
+  assign_ring_streams(ranges, queues);
+  for (const auto &q : queues) assert(!q.rows && q.ranges.empty());
+  std::puts("PASS intact largest-first ring runs, balanced loads, empty and highly skewed reuse");
+}
+
 int main() {
-  for (int capacity : {4096, 4113, 6144, 8192, 10003, 32768}) check_ring(capacity);
+  check_assignment();
+  for (int capacity : {4096, 4113, 5120, 6144, 8192, 10003, 32768}) check_ring(capacity);
   std::puts("PASS ring DMA range and byte parity: 16 lanes, width 4096, scattered source tokens, untouched slots");
   for (int pattern=0; pattern<3; ++pattern)
     for (bool holes : {false,true})

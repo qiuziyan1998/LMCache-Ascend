@@ -268,22 +268,28 @@ PYBIND11_MODULE(c_ops, m) {
   py::class_<PackTraceFile, std::shared_ptr<PackTraceFile>>(m, "HostDmaPackTrace")
       .def(py::init<const std::string &>());
   py::class_<Arena, std::shared_ptr<Arena>>(m, "HostDmaArena")
-      .def(py::init([](int n, int w, int l, int k, int pe, torch::Tensor stage, torch::Tensor words) {
+      .def(py::init([](int n, int w, int l, int k, int pe, torch::Tensor stage, torch::Tensor words, int streams) {
         const int64_t rows = int64_t(n) * w;
+        TORCH_CHECK(Arena::valid_stream_count(streams) && (streams == 1 || !stage.numel()),
+                    "Only ring DMA supports multiple streams (1, 2, 4 or 8)");
+        const int64_t required_words = 1 + (streams - 1) * (Arena::ready_stride / sizeof(int64_t));
         TORCH_CHECK(n > 0 && w > 0 && rows < INT32_MAX / 8 && k > 0 && pe > 0 &&
                     int64_t(k) + pe < INT32_MAX && stage.scalar_type() == at::kByte &&
                     stage.dim() == 2 && stage.size(0) == l &&
                     (stage.size(1) == 0 ||
                      stage.size(1) == (((rows + 2) * 4 + 63) / 64 * 64 + rows * (int64_t(k) + pe) + 63) / 64 * 64) &&
-                    words.scalar_type() == at::kLong && words.numel() >= 1 && stage.is_contiguous() &&
+                    words.scalar_type() == at::kLong && words.numel() >= required_words && stage.is_contiguous() &&
                     words.is_contiguous() && stage.device().is_privateuseone() && stage.device() == words.device() &&
                     !(reinterpret_cast<uintptr_t>(words.data_ptr()) % 64) &&
                     !(reinterpret_cast<uintptr_t>(stage.data_ptr()) % 64), "invalid host DMA staging storage");
         c10::OptionalDeviceGuard guard(device_of(stage));
         auto flag = reinterpret_cast<uintptr_t>(words.data_ptr());
-        return std::make_shared<Arena>(n, w, l, k, pe, stage.numel() ? reinterpret_cast<uintptr_t>(stage.data_ptr()) : 0, flag);
-      }), py::keep_alive<1, 7>(), py::keep_alive<1, 8>())
-      .def("stream_id", &Arena::stream_id);
+        return std::make_shared<Arena>(n, w, l, k, pe, stage.numel() ? reinterpret_cast<uintptr_t>(stage.data_ptr()) : 0,
+                                       flag, streams);
+      }), py::arg("lanes"), py::arg("width"), py::arg("layers"), py::arg("k_bytes"), py::arg("pe_bytes"),
+          py::arg("stage"), py::arg("words"), py::arg("streams") = 1, py::keep_alive<1, 7>(), py::keep_alive<1, 8>())
+      .def("stream_id", &Arena::stream_id)
+      .def("stream_ids", &Arena::stream_ids);
   py::class_<Job>(m, "HostDmaJob")
       .def(py::init<std::shared_ptr<Arena>, int, int, int, bool, std::shared_ptr<PackTeam>>(),
            py::arg("arena"), py::arg("lanes"), py::arg("width"), py::arg("layers"),

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // Compile with csrc/graph/{host_dma,host_dma_pack_team}.cpp, -DLMC_HAS_SFA_HOST_DMA=1 and
-// -Itests/native/host_dma_mock. Two independent CPU FIFOs model ACL ordering.
+// -Itests/native/host_dma_mock. Independent CPU FIFOs model ACL stream ordering.
 #ifdef NDEBUG
 #undef NDEBUG
 #endif
@@ -239,13 +239,14 @@ template <class Index, int W = 5, int steps = 100, bool direct = false, class Sl
   for (int i=2+4*L; i<2+5*L; ++i) assert(sample[i] == (W > 5 ? 4 : 1));
   for (auto us : job.h2d_time_us()) assert(us >= 0);
 }
-void ring_replays() {
+void ring_replays(int streams) {
   using namespace lmc::host_dma;
   constexpr int lanes = 2, width = 8, block = 4, layers = 3, cap = 36;
   constexpr int k_bytes = 64, pe_bytes = 64, history = 64;
   Stream side;
-  uint64_t ready = 0;
-  auto arena = std::make_shared<Arena>(lanes, width, layers, k_bytes, pe_bytes, 0, (uintptr_t)&ready);
+  alignas(64) uint64_t ready[Arena::max_streams][Arena::ready_stride / sizeof(uint64_t)]{};
+  auto arena = std::make_shared<Arena>(lanes, width, layers, k_bytes, pe_bytes, 0, (uintptr_t)ready, streams);
+  assert(arena->stream_ids().size() == size_t(streams));
   Job job(arena, lanes, width, layers, true, std::make_shared<PackTeam>(2));
   alignas(64) uint8_t k[layers][cap][k_bytes]{}, pe[layers][cap][pe_bytes]{};
   uint8_t pages[layers][lanes][history*(k_bytes+pe_bytes)]{};
@@ -315,11 +316,13 @@ void ring_replays() {
     const auto sample = job.last_sample();
     for (int l = 0; l < layers; ++l) assert(sample[5 + 4 * l] == misses * (k_bytes + pe_bytes));
 #if LMC_HAS_SFA_BATCH_DMA
-    const size_t expected_calls = ranges ? 1 : 0;
+    const size_t expected_calls = std::min(size_t(streams), ranges / 2);
 #else
     const size_t expected_calls = ranges;
 #endif
     assert(job.h2d_api_calls() == std::vector<size_t>(layers,expected_calls));
+    for (int q = 0; q < streams; ++q) assert(ready[q][0] == layers);
+    for (auto us : job.h2d_time_us()) assert(us >= 0 && (misses || us == 0));
   }
   traced_ids = traced_ids_end = 0;
   id_graph_stream = nullptr;
@@ -410,12 +413,12 @@ static void check_pack_trace() {
 // Queue every binding and replay before allowing either FIFO to execute. The
 // root forks the feeder and joins all consumers before publishing the next
 // binding, just like the captured serving graph.
-static void queued_host_bindings() {
+static void queued_host_bindings(int streams) {
   using namespace lmc::host_dma;
   constexpr int layers = 3, bytes = 64, slots = 4, versions = 3;
   Stream root, feeder;
-  uint64_t ready = 0;
-  auto arena = std::make_shared<Arena>(1, 1, layers, bytes, bytes, 0, (uintptr_t)&ready);
+  alignas(64) uint64_t ready[Arena::max_streams][Arena::ready_stride / sizeof(uint64_t)]{};
+  auto arena = std::make_shared<Arena>(1, 1, layers, bytes, bytes, 0, (uintptr_t)ready, streams);
   Job job(arena, 1, 1, layers, false);
   auto sources = std::make_shared<SourceTable>(layers, 1);
   job.set_source_table(sources, {2, 0, 1});
@@ -470,8 +473,8 @@ static void queued_host_bindings() {
   start.set_value();
   root.drain();
   feeder.drain();
-  assert(downloads == versions * 2 && worker_publications == layers * 2 + 1);
-  std::puts("PASS queued binding changes: two metadata D2H per group, empty group one publish, byte-exact K/PE");
+  assert(downloads == versions * 2 && worker_publications == (layers + streams - 1) * 2 + streams);
+  std::printf("PASS %d streams, queued bindings, empty/idle streams, one shared metadata snapshot\n", streams);
 }
 
 int main() {
@@ -483,10 +486,12 @@ int main() {
   replays<int64_t, 5, 32, true, int32_t>();
   reject_batch = false;
   replays<int32_t, 1536, 12, true>();
-  ring_replays();
+  for (int streams : {1, 2, 4, 8}) {
+    ring_replays(streams);
+    queued_host_bindings(streams);
+  }
   serving_width_id_download(false);
   serving_width_id_download(true);
-  queued_host_bindings();
-  std::puts("PASS ring DMA: 120 replays, one full miss-ID D2H shared by three layers, wrap and byte-exact K/PE");
+  std::puts("PASS ring DMA: 4 x 120 replays, one full miss-ID D2H shared by three layers, wrap and byte-exact K/PE");
   std::puts("PASS staged and direct four-layer asynchronous replays, bit-exact K/PE and untouched scratch holes");
 }
