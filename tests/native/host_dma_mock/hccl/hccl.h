@@ -11,3 +11,5 @@ inline HcclResult HcclGetRootInfo(HcclRootInfo *) { return HCCL_SUCCESS; }
 inline HcclResult HcclCommDestroy(HcclComm) { return HCCL_SUCCESS; }
 HcclResult HcclCommInitRootInfoConfig(uint32_t, const HcclRootInfo *, uint32_t, const HcclCommConfig *, HcclComm *);
 HcclResult HcclAllGather(void *, void *, uint64_t, HcclDataType, HcclComm, aclrtStream);
+HcclResult HcclAllGatherV(void *, uint64_t, void *, const void *, const void *,
+                          HcclDataType, HcclComm, aclrtStream);

@@ -14,6 +14,7 @@ class Job;
 class PackTeam;
 class PackTraceFile;
 #if LMC_HAS_SFA_TP_HCCL
+struct TpWire;
 // One ordered exchange per TP group. All captured shapes and layers share
 // one send packet, one receive buffer and one double-buffered CPU mailbox.
 class TpExchange {
@@ -29,7 +30,7 @@ public:
   uint8_t *const recv;
   void *const ready;
   bool agree(const int32_t *ids, const int32_t *headers, int n, int layer, int layers, size_t &total);
-  void gather(size_t bytes, void *stream);
+  void gather(const TpWire &wire, void *stream);
   uint64_t fallback_groups() const { return fallback_count.load(std::memory_order_relaxed); }
 private:
   void *comm = nullptr;

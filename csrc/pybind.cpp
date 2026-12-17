@@ -266,10 +266,11 @@ PYBIND11_MODULE(c_ops, m) {
                     size_t(box.numel()) == bytes && k > 0 && pe > 0 && k <= 16384 && pe <= 16384 &&
                     k % 64 == 0 && pe % 64 == 0 && rank >= 0 && rank < world,
                     "invalid TP KV buffer dimensions");
-        const int64_t stride = ((int64_t(n) * width + world - 1) / world) * (k + pe);
+        const int64_t stride = ((int64_t(n) + world - 1) / world) * width * (k + pe);
         TORCH_CHECK(packets.device().is_privateuseone() && packets.scalar_type() == at::kByte &&
                     packets.is_contiguous() && packets.numel() == (world + 1) * stride &&
-                    flag.device() == packets.device() && flag.scalar_type() == at::kLong && flag.numel() >= 1,
+                    flag.device() == packets.device() && flag.scalar_type() == at::kLong &&
+                    flag.is_contiguous() && flag.numel() >= 8,
                     "invalid TP exchange storage");
         const c10::OptionalDeviceGuard guard(device_of(packets));
         const std::string info = root;

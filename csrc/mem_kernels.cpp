@@ -1,5 +1,6 @@
 #include "mem_kernels.h"
 #include "graph/sparse_graph_kernel.h"
+#include "graph/tp_request_plan.h"
 #include "graph/sparse_prefetch_gate.h"
 #include "common/slow_path_diagnostics.h"
 #include "tiling/platform/platform_ascendc.h"
@@ -977,14 +978,16 @@ void sparse_graph_kv_transfer(
   }
   uint8_t *packet = nullptr;
   void *ready = nullptr;
-  const int64_t shard_rows = (selected.numel() + pieces - 1) / pieces;
+  const int32_t row_width = selected.size(1);
+  const int64_t shard_rows = ((requests + pieces - 1) / pieces) * row_width;
   if (tp_packet) {
 #if LMC_HAS_SFA_TP_HCCL
     TORCH_CHECK(tp_ready && tp_ready->device() == selected.device() &&
-                tp_ready->scalar_type() == at::kLong && tp_ready->numel() >= 1,
+                tp_ready->scalar_type() == at::kLong && tp_ready->is_contiguous() && tp_ready->numel() >= 8,
                 "missing TP transfer signal");
     ready = tp_ready->data_ptr();
-    TORCH_CHECK(!admission && !gate_word && !copy_plan && selected.scalar_type() == at::kInt &&
+    TORCH_CHECK(requests <= lmc::kTpMaxRequests && pieces <= lmc::kTpMaxRanks &&
+                row_width <= 32768 && !admission && !gate_word && !copy_plan && selected.scalar_type() == at::kInt &&
                 tp_rank >= 0 && tp_rank < pieces && pieces > 1 &&
                 tp_packet->device() == selected.device() && tp_packet->scalar_type() == at::kByte &&
                 tp_packet->is_contiguous() && tp_packet->numel() >= shard_rows * (k_bytes + pe_bytes),
@@ -1006,7 +1009,6 @@ void sparse_graph_kv_transfer(
   const bool index64 = selected.scalar_type() == at::kLong;
   const bool slot64 = slots.scalar_type() == at::kLong;
   const int32_t chunks_per_request = ptrs.size(1) / requests;
-  const int32_t row_width = selected.size(1);
   const int32_t count_stride = counts.stride(0);
   const int64_t destination_slots = std::min(state.vllm_k_bytes / k_bytes,
                                             state.vllm_v_bytes / pe_bytes);

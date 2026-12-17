@@ -2,6 +2,8 @@
 #include "sparse_graph_kernel.h"
 #include "kernel_operator.h"
 #include "sparse_copy_plan.h"
+#define LMC_TP_INLINE __aicore__ inline
+#include "tp_request_plan.h"
 
 namespace {
 // Scalar GM reads on 910B use a private DCache. A graph replay can put new
@@ -31,7 +33,7 @@ public:
       int32_t chunks_per_request, int32_t requests, int32_t row_width,
       int32_t count_stride, int32_t k_bytes, int32_t pe_bytes,
       int64_t destination_slots, int32_t piece = 0, int32_t pieces = 1,
-      __gm__ int32_t *plan = nullptr) {
+      __gm__ int32_t *plan = nullptr, const lmc::TpRequestPlan *local = nullptr) {
     auto count = reinterpret_cast<__gm__ int32_t *>(counts);
     auto limit = reinterpret_cast<__gm__ int32_t *>(limits);
     auto index = reinterpret_cast<__gm__ Index *>(selected);
@@ -43,7 +45,11 @@ public:
     int32_t length = 0;
     int32_t first_row = 0;
     int32_t last_row = requests - 1;
-    if constexpr (Planned) {
+    if constexpr (TpPacket) {
+      length = local->load[piece];
+      last_row = local->size - 1;
+      pe = k + static_cast<int64_t>(length) * k_bytes;
+    } else if constexpr (Planned) {
       auto record = plan + requests + static_cast<int64_t>(piece) * lmc::kPieceFields;
       clean_invalidate_range(record, 0, lmc::kPieceFields - 1);
       offset = record[0];
@@ -54,12 +60,7 @@ public:
           first_row < 0 || last_row >= requests || first_row > last_row) return;
       length = stop - offset;
     } else {
-      if constexpr (TpPacket) {
-        // A capture reuses both tables at stable addresses across replays.
-        clean_invalidate_range(limit, 0, requests - 1);
-      }
       for (int32_t row = 0; row < requests; ++row) {
-        if constexpr (TpPacket) clean_invalidate_line(count + static_cast<int64_t>(row) * count_stride);
         length += lmc::active_sparse_rows(count[static_cast<int64_t>(row) * count_stride], limit[row], row_width);
       }
       if (Sharded) {
@@ -69,9 +70,6 @@ public:
         length = per_piece + (piece < extra ? 1 : 0);
       }
     }
-    // Each TP sender owns exactly one balanced slice. Its K plane is
-    // followed by its live PE plane, with any padding at the end.
-    if constexpr (TpPacket) pe = k + static_cast<int64_t>(length) * k_bytes;
     const int32_t quotient = length / cores;
     const int32_t remainder = length % cores;
     const int32_t begin = offset + core * quotient + (core < remainder ? core : remainder);
@@ -92,9 +90,12 @@ public:
       }
     }
     int32_t prefix = Planned && first_row ? plan[first_row - 1] : 0;
-    for (int32_t row = first_row; row <= last_row; ++row) {
+    for (int32_t i = first_row; i <= last_row; ++i) {
+      const int32_t row = TpPacket ? local->lane(i) : i;
       int32_t row_end;
-      if constexpr (Planned) {
+      if constexpr (TpPacket) {
+        row_end = prefix + local->rows(i);
+      } else if constexpr (Planned) {
         row_end = plan[row];
         if (prefix < 0 || row_end < prefix || row_end - prefix > row_width) return;
       } else {
@@ -236,8 +237,27 @@ PIECE_KERNEL(sfa_copy_piece_i64_s64, int64_t, int64_t)
 
 extern "C" __global__ __aicore__ void sfa_copy_tp(GRAPH_ARGS, int32_t rank, int32_t world) {
   KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
+  auto count = reinterpret_cast<__gm__ int32_t *>(counts);
+  auto limit = reinterpret_cast<__gm__ int32_t *>(limits);
+  clean_invalidate_range(limit, 0, requests - 1);
+  lmc::TpRequestPlan plan;
+  plan.size = 0;
+  for (int i = 0; i < requests; ++i) {
+    auto p = count + static_cast<int64_t>(i) * count_stride;
+    clean_invalidate_line(p);
+    const int n = p[0];
+    if (n < 0 || n > row_width) return;
+    plan.add(i, n);
+  }
+  plan.sort(world);
+  int local = 0;
+  for (int i = 0; i < plan.size; ++i) {
+    if (plan.assign(i, world) == rank) plan.keys[local++] = plan.keys[i];
+  }
+  plan.size = local;
+  if (!local) return;
   SparseGraphCopy<int32_t, int32_t> copy;
-  copy.Run<true, false, true>(GRAPH_VALUES, rank, world);
+  copy.Run<false, false, true>(GRAPH_VALUES, rank, world, nullptr, &plan);
 }
 
 #define PLANNED_KERNEL(NAME, INDEX, SLOT) \

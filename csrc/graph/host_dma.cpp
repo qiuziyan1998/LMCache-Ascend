@@ -8,6 +8,9 @@
 #if LMC_HAS_SFA_TP_HCCL
 #include "host_dma_tp.h"
 #include <hccl/hccl.h>
+#if __has_include(<hccl/hccl_comm.h>)
+#include <hccl/hccl_comm.h>
+#endif
 #endif
 #include <array>
 #include <atomic>
@@ -97,7 +100,8 @@ std::string TpExchange::root() {
   return {reinterpret_cast<const char *>(&info), sizeof(info)};
 }
 size_t TpExchange::mailbox_bytes(int world, int lanes, int width) {
-  if (world < 2 || world > 64 || lanes <= 0 || width <= 0 || int64_t(lanes) * width > INT32_MAX / 8)
+  if (world < 2 || world > kTpMaxRanks || lanes <= 0 || lanes > kTpMaxRequests ||
+      width <= 0 || width > 32768)
     throw std::invalid_argument("invalid TP transfer geometry");
   // Sequence, topology, live lane counts, then just the live int32 IDs.
   return 2 * world * ((64 + size_t(lanes) * (1 + width) * sizeof(int32_t) + 63) & ~size_t{63});
@@ -105,7 +109,7 @@ size_t TpExchange::mailbox_bytes(int world, int lanes, int width) {
 TpExchange::TpExchange(int r, int w, int n, int cols, int kb, int pb, const std::string &root_bytes,
                        uintptr_t shared, uintptr_t data, uintptr_t flag, uintptr_t stream)
     : rank(r), world(w), lanes(n), width(cols), k(kb), pe(pb), send(reinterpret_cast<uint8_t *>(data)),
-      recv(send + ((size_t(n) * cols + w - 1) / w) * (kb + pb)), ready(reinterpret_cast<void *>(flag)),
+      recv(send + ((size_t(n) + w - 1) / w) * cols * (kb + pb)), ready(reinterpret_cast<void *>(flag)),
       mailbox(reinterpret_cast<uint8_t *>(shared)) {
   HcclRootInfo info{};
   if (root_bytes.size() != sizeof(info) || rank < 0 || rank >= world || !shared || !data || !flag ||
@@ -121,7 +125,15 @@ TpExchange::TpExchange(int r, int w, int n, int cols, int kb, int pb, const std:
   comm = handle;
   try {
     // Allocate algorithm resources once, before any captured graph can wait on this queue.
-    gather(64, reinterpret_cast<void *>(stream));
+    int32_t rows[kTpMaxRanks]{};
+    TpWire wire;
+    std::fill_n(rows, world, 1);
+    wire.set(rows, world, 64);
+    gather(wire, reinterpret_cast<void *>(stream));
+    TpWire uneven;
+    rows[0] = 2;
+    uneven.set(rows, world, 64);
+    gather(uneven, reinterpret_cast<void *>(stream));
     check(aclrtSynchronizeStream(reinterpret_cast<aclrtStream>(stream)), "warm TP exchange");
   } catch (...) {
     HcclCommDestroy(handle);
@@ -131,9 +143,18 @@ TpExchange::TpExchange(int r, int w, int n, int cols, int kb, int pb, const std:
 TpExchange::~TpExchange() {
   if (comm) HcclCommDestroy(reinterpret_cast<HcclComm>(comm));
 }
-void TpExchange::gather(size_t bytes, void *stream) {
-  check_comm(HcclAllGather(send, recv, bytes, HCCL_DATA_TYPE_INT8, reinterpret_cast<HcclComm>(comm),
-                           reinterpret_cast<aclrtStream>(stream)), "AllGather");
+void TpExchange::gather(const TpWire &wire, void *stream) {
+  auto handle = reinterpret_cast<HcclComm>(comm);
+  auto queue = reinterpret_cast<aclrtStream>(stream);
+  if (wire.uniform) {
+    check_comm(HcclAllGather(send, recv, wire.bytes[rank], HCCL_DATA_TYPE_INT8, handle, queue), "AllGather");
+  } else {
+    // Job::run clears the signal before the exchange. A live row is at least
+    // 128 bytes, so a 64-byte contribution denotes an idle sender.
+    void *src = wire.bytes[rank] == 64 ? ready : send;
+    check_comm(HcclAllGatherV(src, wire.bytes[rank], recv, wire.bytes, wire.offsets,
+                              HCCL_DATA_TYPE_INT8, handle, queue), "AllGatherV");
+  }
 }
 
 bool TpExchange::agree(const int32_t *ids, const int32_t *headers, int n, int layer, int layers, size_t &total) {
@@ -261,6 +282,7 @@ struct Arena::Impl {
 #if LMC_HAS_SFA_TP_HCCL
   std::shared_ptr<TpExchange> tp;
   std::vector<TpRun> tp_runs;
+  TpWire tp_wire;
   bool local_batch_supported = true;
 #endif
   std::vector<uint8_t> valid;
@@ -380,9 +402,7 @@ void Arena::set_tp(std::shared_ptr<TpExchange> tp) {
   if (s.tp || s.streams != 1 || s.stage || !tp || tp->width != s.max_width ||
       tp->k != s.k_bytes || tp->pe != s.pe_bytes)
     throw std::invalid_argument("incompatible TP ring arena");
-  const auto max_runs = 2 * s.max_lanes + tp->world - 1;
-  s.tp_runs.reserve(max_runs);
-  for (auto &batch : s.batches) batch.reserve(2 * max_runs);
+  s.tp_runs.reserve(2 * s.max_lanes);
   s.tp = std::move(tp);
 }
 #endif
@@ -520,10 +540,10 @@ void Job::run(int64_t notified_ns) {
     const auto ids = static_cast<const int32_t *>(s.ids.ptr);
     exchange = tp.agree(ids, counts, lanes, source_table ? source_rows[0] : -1, layers, total);
     if (exchange) {
-      if (!plan_tp_ring(s.rows, s.tp_runs, ids, counts, lanes, width, s.k_bytes, s.pe_bytes,
+      if (!plan_tp_ring(s.rows, s.tp_runs, s.tp_wire, ids, counts, lanes, width, s.k_bytes, s.pe_bytes,
                         tp.rank, tp.world, total, slot_counts[0]))
         throw std::runtime_error("invalid TP circular KV header");
-      shard_bytes = ((total + tp.world - 1) / tp.world) * (s.k_bytes + s.pe_bytes);
+      shard_bytes = total ? s.tp_wire.bytes[tp.rank] : 0;
     } else {
       // A different miss order would silently mix up KV. All ranks take the
       // ordinary local ring path, including reloading the indexer in full.
@@ -646,7 +666,7 @@ void Job::run(int64_t notified_ns) {
           ++calls;
         }
         if (shard_bytes) {
-          s.tp->gather(shard_bytes, stream);
+          s.tp->gather(s.tp_wire, stream);
           submit_direct<true>(s.batches[i], stream, s.device, s.local_batch_supported);
         }
       } else

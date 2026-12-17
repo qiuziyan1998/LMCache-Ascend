@@ -1,14 +1,25 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
 #include "host_dma_direct.h"
+#include "tp_request_plan.h"
 
 namespace lmc::host_dma {
-// Matches SparseGraphCopy::Run<true> exactly, including one-row and empty shards.
-struct TpSlice {
-  size_t first, rows;
-  TpSlice(size_t total, size_t world, size_t rank)
-      : first(rank * (total / world) + std::min(rank, total % world)),
-        rows(total / world + (rank < total % world)) {}
+struct TpWire {
+  uint64_t bytes[kTpMaxRanks], offsets[kTpMaxRanks];
+  bool uniform;
+
+  void set(const int32_t *rows, int world, int row_bytes) {
+    uint64_t end = 0;
+    uniform = true;
+    for (int r = 0; r < world; ++r) {
+      // Keep empty ranks in the collective with one zero cache line.
+      // All-empty groups bypass HCCL altogether.
+      bytes[r] = rows[r] ? uint64_t(rows[r]) * row_bytes : 64;
+      offsets[r] = end;
+      end += bytes[r];
+      uniform &= bytes[r] == bytes[0];
+    }
+  }
 };
 
 struct TpRun {
@@ -17,52 +28,55 @@ struct TpRun {
   int count;
 };
 
-// Pack local rows only. The all-gather packets are [K_i, PE_i, <= one row of
-// padding]. Split a local D2D range only where the owning rank changes.
-// This plan is reusable for all layers sharing one set of misses.
-inline bool plan_tp_ring(std::vector<Row> &rows, std::vector<TpRun> &runs,
+// A whole request belongs to one rank. Only a ring wrap can split its D2D write.
+inline bool plan_tp_ring(std::vector<Row> &rows, std::vector<TpRun> &runs, TpWire &wire,
                          const int32_t *ids, const int32_t *headers, int lanes, int width,
                          int k, int pe, int rank, int world, size_t total, int64_t slot_capacity) {
   rows.clear();
   runs.clear();
-  if (world < 2 || rank < 0 || rank >= world) return false;
-  const size_t stride = ((total + world - 1) / world) * (k + pe);
-  int owner = 0;
-  TpSlice shard(total, world, owner);
-  size_t first = 0;
+  if (world < 2 || world > kTpMaxRanks || rank < 0 || rank >= world ||
+      lanes <= 0 || lanes > kTpMaxRequests || width <= 0 || width > 32768) return false;
+  TpRequestPlan plan;
+  plan.size = 0;
   for (int lane = 0; lane < lanes; ++lane) {
-    const auto *h = headers + lane * ring_header_stride;
-    const int count = h[0], cursor = h[1], capacity = h[5] ? h[5] : 2 * width;
-    if (!count) continue;
-    if (count < 0 || count > width || first + count > total ||
-        capacity < width || capacity > 32768 || cursor < 0 || cursor >= capacity ||
-        h[2] <= 0 || h[3] <= 0) return false;
-    const int64_t base = int64_t(h[2]) * h[3];
-    int slot = cursor;
-    for (int col = 0; col < count;) {
-      if (first == shard.first + shard.rows) {
-        if (++owner >= world) return false;
-        shard = TpSlice(total, world, owner);
-      }
-      const auto offset = first - shard.first;
-      const int n = std::min({count - col, capacity - slot, static_cast<int>(shard.rows - offset)});
-      if (n < 1 || base + slot > slot_capacity - n) return false;
-      runs.push_back({stride * owner + offset * k, stride * owner + shard.rows * k + offset * pe,
-                      base + slot, n});
-      if (rank == owner) {
-        for (int i = 0; i < n; ++i) {
-          const int flat = lane * width + col + i;
-          if (ids[flat] < 0) return false;
-          rows.push_back({lane, flat, ids[flat], base + slot + i});
-        }
-      }
-      first += n;
-      col += n;
-      slot += n;
-      if (slot == capacity) slot = 0;
-    }
+    const int count = headers[lane * ring_header_stride];
+    if (count < 0 || count > width) return false;
+    plan.add(lane, count);
   }
-  return first == total && rows.size() == TpSlice(total, world, rank).rows;
+  plan.sort(world);
+  uint8_t owner[kTpMaxRequests];
+  for (int i = 0; i < plan.size; ++i) owner[i] = static_cast<uint8_t>(plan.assign(i, world));
+  wire.set(plan.load, world, k + pe);
+  // At each placement at least one rank has received no more than
+  // floor((lanes - 1) / world) requests, each at most width rows.
+  const int max_rows = ((lanes + world - 1) / world) * width;
+  int32_t used[kTpMaxRanks]{};
+  size_t planned = 0;
+  for (int i = 0; i < plan.size; ++i) {
+    const int lane = plan.lane(i), r = owner[i], count = plan.rows(i);
+    const auto *h = headers + lane * ring_header_stride;
+    const int cursor = h[1], capacity = h[5] ? h[5] : 2 * width;
+    if (capacity < width || capacity > 32768 || cursor < 0 || cursor >= capacity ||
+        h[2] <= 0 || h[3] <= 0 || plan.load[r] > max_rows) return false;
+    const int64_t base = int64_t(h[2]) * h[3];
+    const int tail = std::min(count, capacity - cursor);
+    if (base + cursor > slot_capacity - tail) return false;
+    const size_t src_k = wire.offsets[r] + size_t(used[r]) * k;
+    const size_t src_pe = wire.offsets[r] + size_t(plan.load[r]) * k + size_t(used[r]) * pe;
+    runs.push_back({src_k, src_pe, base + cursor, tail});
+    if (tail < count)
+      runs.push_back({src_k + size_t(tail) * k, src_pe + size_t(tail) * pe, base, count - tail});
+    if (rank == r) {
+      for (int col = 0; col < count; ++col) {
+        const int flat = lane * width + col;
+        if (ids[flat] < 0) return false;
+        rows.push_back({lane, flat, ids[flat], base + (col < tail ? cursor + col : col - tail)});
+      }
+    }
+    used[r] += count;
+    planned += count;
+  }
+  return planned == total && rows.size() == size_t(plan.load[rank]);
 }
 
 inline void tp_destinations(DirectBatch &out, const std::vector<TpRun> &runs, uint8_t *gathered,

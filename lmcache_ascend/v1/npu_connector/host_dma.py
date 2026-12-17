@@ -225,7 +225,7 @@ class HostDmaTP:
 
         if not hasattr(c_ops, "HostDmaTP"):
             raise RuntimeError(
-                "Type 4 requires LMCache-Ascend built with HCCL communicator config"
+                "Type 4 requires LMCache-Ascend built with HCCL config and AllGatherV"
             )
         native = c_ops.HostDmaTP
         self.rank, self.world = tp.rank_in_group, tp.world_size
@@ -248,7 +248,8 @@ class HostDmaTP:
         finally:
             if file is not None:
                 file.close()
-        packet_bytes = ((lanes * width + self.world - 1) // self.world) * (k + pe)
+        # A rank can own a full request even when lanes < world size.
+        packet_bytes = ((lanes + self.world - 1) // self.world) * width * (k + pe)
         self.packets = torch.zeros(
             (self.world + 1, packet_bytes), dtype=torch.uint8, device=device
         )

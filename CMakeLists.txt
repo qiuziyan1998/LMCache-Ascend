@@ -108,12 +108,16 @@ else()
     ]] LMC_HAS_SFA_BATCH_DMA)
     check_cxx_source_compiles([[
       #include <hccl/hccl.h>
+      #if __has_include(<hccl/hccl_comm.h>)
+      #include <hccl/hccl_comm.h>
+      #endif
       int main() {
         HcclCommConfig config{};
         config.hcclOpExpansionMode = 1;
         (void)sizeof(&HcclCommConfigInit);
         (void)sizeof(&HcclCommInitRootInfoConfig);
         (void)sizeof(&HcclAllGather);
+        (void)sizeof(&HcclAllGatherV);
         return 0;
       }
     ]] LMC_HAS_SFA_TP_HCCL)
