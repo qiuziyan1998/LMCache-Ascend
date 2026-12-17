@@ -114,9 +114,9 @@ int aclrtMemcpyBatchAsync(void **dst, size_t *cap, void **src, size_t *sizes, si
   assert(n && na == 1 && start[0] == 0);
   const bool upload = attrs->srcLoc.type == ACL_MEM_LOCATION_TYPE_HOST;
   assert(upload ? attrs->dstLoc.type == ACL_MEM_LOCATION_TYPE_DEVICE && attrs->dstLoc.id == 0 :
-                  attrs->srcLoc.type == ACL_MEM_LOCATION_TYPE_DEVICE && attrs->srcLoc.id == 0 &&
-                  attrs->dstLoc.type == ACL_MEM_LOCATION_TYPE_HOST);
-  const auto direction = upload ? ACL_MEMCPY_HOST_TO_DEVICE : ACL_MEMCPY_DEVICE_TO_HOST;
+                  attrs->srcLoc.type == ACL_MEM_LOCATION_TYPE_DEVICE && attrs->srcLoc.id == 0);
+  const auto direction = upload ? ACL_MEMCPY_HOST_TO_DEVICE :
+      attrs->dstLoc.type == ACL_MEM_LOCATION_TYPE_DEVICE ? ACL_MEMCPY_DEVICE_TO_DEVICE : ACL_MEMCPY_DEVICE_TO_HOST;
   *fail = SIZE_MAX;
   if (reject_batch) {
     // Exercise a partially submitted batch. The worker must publish only
@@ -477,7 +477,112 @@ static void queued_host_bindings(int streams) {
   std::printf("PASS %d streams, queued bindings, empty/idle streams, one shared metadata snapshot\n", streams);
 }
 
+#if LMC_HAS_SFA_TP_HCCL
+#include <hccl/hccl.h>
+#include "../../csrc/graph/host_dma_tp.h"
+int aclrtSynchronizeStream(void *s) { static_cast<Stream *>(s)->drain(); return 0; }
+HcclResult HcclCommInitRootInfoConfig(uint32_t world, const HcclRootInfo *, uint32_t rank,
+                                      const HcclCommConfig *c, HcclComm *comm) {
+  assert(world == 4 && rank < world && c->hcclOpExpansionMode == 1);
+  *comm = reinterpret_cast<void *>(uintptr_t(rank + 1));
+  return HCCL_SUCCESS;
+}
+static int all_gathers = 0;
+HcclResult HcclAllGather(void *src, void *dst, uint64_t bytes, HcclDataType type, HcclComm comm, aclrtStream stream) {
+  assert(bytes && type == HCCL_DATA_TYPE_INT8);
+  static_cast<Stream *>(stream)->add([=] {
+    static std::mutex mutex;
+    static std::condition_variable changed;
+    static int arrivals = 0;
+    static size_t size;
+    static void *in[4], *out[4];
+    std::unique_lock<std::mutex> lock(mutex);
+    if (!arrivals) size = bytes;
+    assert(size == bytes);
+    const auto r = reinterpret_cast<uintptr_t>(comm) - 1;
+    in[r] = src; out[r] = dst;
+    const int current = all_gathers;
+    if (++arrivals == 4) {
+      for (auto p : out) {
+        for (int i = 0; i < 4; ++i) std::memcpy(static_cast<char *>(p) + i * size, in[i], size);
+      }
+      arrivals = 0;
+      ++all_gathers;
+      changed.notify_all();
+    } else {
+      assert(changed.wait_for(lock, std::chrono::seconds(10), [&] { return current != all_gathers; }));
+    }
+  });
+  return HCCL_SUCCESS;
+}
+static void tp_replays() {
+  using namespace lmc::host_dma;
+  constexpr int width = 16, bytes = 64, capacity = 24, layers = 4, world = 4;
+  alignas(64) uint8_t box[4096]{};
+  assert(TpExchange::mailbox_bytes(world, 1, width) <= sizeof(box));
+  const auto info = TpExchange::root();
+  std::vector<std::thread> ranks;
+  for (int r = 0; r < world; ++r) ranks.emplace_back([&, r] {
+    Stream root;
+    auto stream = uintptr_t(&root);
+    alignas(64) uint64_t signal = 0;
+    alignas(64) uint64_t ready = 0;
+    alignas(64) uint8_t packets[(world + 1) * width / world * 2 * bytes]{};
+    alignas(64) uint8_t kv[layers][2][capacity + 1][bytes]{};
+    uint8_t host[layers][2][width][bytes];
+    int64_t tables[layers][4];
+    std::vector<uintptr_t> k, pe, sources;
+    for (int l = 0; l < layers; ++l) {
+      k.push_back(uintptr_t(kv[l][0]));
+      pe.push_back(uintptr_t(kv[l][1]));
+      auto &d = tables[l];
+      d[0] = d[1] = width;
+      d[2] = intptr_t(host[l][0]); d[3] = intptr_t(host[l][1]);
+      sources.push_back(uintptr_t(d));
+      for (int field = 0; field < 2; ++field)
+        for (int t = 0; t < width; ++t) std::memset(host[l][field][t], 1 + 40*l + 16*field + t, bytes);
+    }
+    auto arena = std::make_shared<Arena>(1, width, layers, bytes, bytes, 0, uintptr_t(&ready));
+    arena->set_tp(std::make_shared<TpExchange>(r, world, 1, width, bytes, bytes, info,
+                  uintptr_t(box), uintptr_t(packets), uintptr_t(&signal), stream));
+    Job job(arena, 1, width, layers, false);
+    job.set_destinations(k, pe, std::vector<int64_t>(layers, capacity + 1), bytes, bytes);
+    int32_t ids[width]{}, header[ring_header_stride]{};
+    root.capture = true;
+    job.begin(stream, uintptr_t(ids), 4, uintptr_t(header), sources, 0, 0, true);
+    for (int l = 0; l < layers; ++l) job.wait(stream, l);
+    root.capture = false;
+    for (int trial = 0; trial < 32; ++trial) {
+      const int count = trial % width;
+      header[0] = count; header[1] = capacity - r - 1; header[2] = header[3] = 1; header[5] = capacity;
+      for (int j = 0; j < count; ++j) ids[j] = (j+trial+(trial == 9 && r == 2)) % width;
+      TpSlice local(count, world, r);
+      for (size_t j = 0; j < local.rows; ++j) {
+        for (int f = 0; f < 2; ++f)
+          std::memcpy(packets + (j + f*local.rows)*bytes, host[0][f][ids[local.first+j]], bytes);
+      }
+      std::memset(kv, 0, sizeof(kv));
+      aclrtValueWrite(&signal, 1, 0, &root);
+      for (auto &op : root.graph) root.add(op);
+      root.drain();
+      assert(!signal);
+      for (int j = 0; j < count; ++j) {
+        int slot = 1 + (header[1] + j) % capacity;
+        for (int l = 0; l < layers; ++l)
+          for (int f = 0; f < 2; ++f) assert(!std::memcmp(kv[l][f][slot], host[l][f][ids[j]], bytes));
+      }
+    }
+  });
+  for (auto &rank : ranks) rank.join();
+  assert(all_gathers == 1 + (32 - 2 - 1) * layers);
+  std::puts("PASS TP4, 32 shared graph replays, empty shards, mismatch fallback, exact layer delivery");
+}
+#endif
+
 int main() {
+#if LMC_HAS_SFA_TP_HCCL
+  tp_replays();
+#endif
   check_pack_trace();
   replays<int32_t>(); replays<int64_t>();
   replays<int32_t, 1536, 12>(); replays<int64_t, 1536, 12>();

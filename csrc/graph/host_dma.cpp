@@ -5,6 +5,10 @@
 #include "host_dma_pack_trace.h"
 #include "host_dma_direct.h"
 #include <acl/acl_rt.h>
+#if LMC_HAS_SFA_TP_HCCL
+#include "host_dma_tp.h"
+#include <hccl/hccl.h>
+#endif
 #include <array>
 #include <atomic>
 #include <chrono>
@@ -46,6 +50,7 @@ struct Timer {
   Timer(const Timer &) = delete;
   Timer &operator=(const Timer &) = delete;
 };
+template <bool Local = false>
 size_t submit_direct(DirectBatch &batch, aclrtStream stream, int32_t device, bool &batch_supported) {
   if (batch.src.empty()) return 0;
   size_t calls = 0;
@@ -53,6 +58,10 @@ size_t submit_direct(DirectBatch &batch, aclrtStream stream, int32_t device, boo
   if (batch_supported && batch.sizes.size() > 1) {
     aclrtMemcpyBatchAttr attr{};
     attr.srcLoc.type = ACL_MEM_LOCATION_TYPE_HOST;
+    if constexpr (Local) {
+      attr.srcLoc.type = ACL_MEM_LOCATION_TYPE_DEVICE;
+      attr.srcLoc.id = static_cast<uint32_t>(device);
+    }
     attr.dstLoc.type = ACL_MEM_LOCATION_TYPE_DEVICE;
     attr.dstLoc.id = static_cast<uint32_t>(device);
     size_t first = 0, failed = SIZE_MAX;
@@ -63,17 +72,117 @@ size_t submit_direct(DirectBatch &batch, aclrtStream stream, int32_t device, boo
     // Some HDKs decline batch submission. Reissuing even a partial prefix
     // is safe: these writes are disjoint, idempotent and precede publication
     // on the same stream. Both endpoints stay valid until completion.
-    std::fprintf(stderr, "SFA direct DMA: batch rc=%d descriptor=%zu; using per-range H2D on this arena\n",
+    std::fprintf(stderr, "SFA direct DMA: batch rc=%d descriptor=%zu; using per-range copies on this arena\n",
                  int(rc), failed);
     batch_supported = false;
   }
 #endif
   for (size_t i = 0; i < batch.sizes.size(); ++i)
     check(aclrtMemcpyAsync(batch.dst[i], batch.sizes[i], batch.src[i], batch.sizes[i],
-                           ACL_MEMCPY_HOST_TO_DEVICE, stream), "direct KV H2D");
+                           Local ? ACL_MEMCPY_DEVICE_TO_DEVICE : ACL_MEMCPY_HOST_TO_DEVICE, stream), "direct KV copy");
   return calls + batch.sizes.size();
 }
 } // namespace
+#if LMC_HAS_SFA_TP_HCCL
+namespace {
+void check_comm(HcclResult rc, const char *where) {
+  if (rc != HCCL_SUCCESS)
+    throw std::runtime_error(std::string("SFA TP ") + where + " rc=" + std::to_string(int(rc)));
+}
+} // namespace
+
+std::string TpExchange::root() {
+  HcclRootInfo info{};
+  check_comm(HcclGetRootInfo(&info), "root");
+  return {reinterpret_cast<const char *>(&info), sizeof(info)};
+}
+size_t TpExchange::mailbox_bytes(int world, int lanes, int width) {
+  if (world < 2 || world > 64 || lanes <= 0 || width <= 0 || int64_t(lanes) * width > INT32_MAX / 8)
+    throw std::invalid_argument("invalid TP transfer geometry");
+  // Sequence, topology, live lane counts, then just the live int32 IDs.
+  return 2 * world * ((64 + size_t(lanes) * (1 + width) * sizeof(int32_t) + 63) & ~size_t{63});
+}
+TpExchange::TpExchange(int r, int w, int n, int cols, int kb, int pb, const std::string &root_bytes,
+                       uintptr_t shared, uintptr_t data, uintptr_t flag, uintptr_t stream)
+    : rank(r), world(w), lanes(n), width(cols), k(kb), pe(pb), send(reinterpret_cast<uint8_t *>(data)),
+      recv(send + ((size_t(n) * cols + w - 1) / w) * (kb + pb)), ready(reinterpret_cast<void *>(flag)),
+      mailbox(reinterpret_cast<uint8_t *>(shared)) {
+  HcclRootInfo info{};
+  if (root_bytes.size() != sizeof(info) || rank < 0 || rank >= world || !shared || !data || !flag ||
+      (shared | data | flag) % 64)
+    throw std::invalid_argument("invalid TP exchange initialization");
+  std::memcpy(&info, root_bytes.data(), sizeof(info));
+  HcclCommConfig config{};
+  HcclCommConfigInit(&config);
+  config.hcclOpExpansionMode = 1;  // HcclCommConfig HOST on Atlas A2, independent of model TP.
+  config.hcclBufferSize = 16;      // MiB. Large packets are chunked internally by HCCL.
+  HcclComm handle = nullptr;
+  check_comm(HcclCommInitRootInfoConfig(world, &info, rank, &config, &handle), "initialize");
+  comm = handle;
+  try {
+    // Allocate algorithm resources once, before any captured graph can wait on this queue.
+    gather(64, reinterpret_cast<void *>(stream));
+    check(aclrtSynchronizeStream(reinterpret_cast<aclrtStream>(stream)), "warm TP exchange");
+  } catch (...) {
+    HcclCommDestroy(handle);
+    throw;
+  }
+}
+TpExchange::~TpExchange() {
+  if (comm) HcclCommDestroy(reinterpret_cast<HcclComm>(comm));
+}
+void TpExchange::gather(size_t bytes, void *stream) {
+  check_comm(HcclAllGather(send, recv, bytes, HCCL_DATA_TYPE_INT8, reinterpret_cast<HcclComm>(comm),
+                           reinterpret_cast<aclrtStream>(stream)), "AllGather");
+}
+
+bool TpExchange::agree(const int32_t *ids, const int32_t *headers, int n, int layer, int layers, size_t &total) {
+  // One check per indexer on the existing background thread, concurrent with
+  // the indexer's AIV copy. Compare logical ids, never rank-local slot numbers.
+  // A fast sender can be at most one group ahead of a reader.
+  const auto ticket = sequence.fetch_add(1, std::memory_order_relaxed) + 1;
+  const size_t stride = mailbox_bytes(world, lanes, width) / (2 * world);
+  auto base = mailbox + (ticket & 1) * world * stride;
+  auto local = base + rank * stride;
+  auto metadata = reinterpret_cast<int32_t *>(local + 8);
+  metadata[0] = layer;
+  metadata[1] = layers;
+  metadata[2] = n;
+  total = 0;
+  auto payload = reinterpret_cast<int32_t *>(local + 64);
+  for (int lane = 0; lane < n; ++lane) {
+    const int count = headers[lane * ring_header_stride];
+    if (count < 0 || count > width) throw std::runtime_error("invalid TP miss count");
+    payload[lane] = count;
+    if (count) std::memcpy(payload + n + total, ids + lane * width, size_t(count) * sizeof(int32_t));
+    total += count;
+  }
+  metadata[3] = static_cast<int32_t>(total);
+  __atomic_store_n(reinterpret_cast<uint64_t *>(local), ticket, __ATOMIC_RELEASE);
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(60);
+  bool equal = true;
+  for (int r = 0; r < world; ++r) {
+    if (r == rank) continue;
+    auto peer = base + r * stride;
+    unsigned polls = 0;
+    while (__atomic_load_n(reinterpret_cast<uint64_t *>(peer), __ATOMIC_ACQUIRE) != ticket) {
+      if (++polls % 2048 == 0) {
+        if (std::chrono::steady_clock::now() > deadline)
+          throw std::runtime_error("TP miss exchange timed out waiting for rank " + std::to_string(r));
+        std::this_thread::yield();
+      }
+    }
+    auto fields = reinterpret_cast<const int32_t *>(peer + 8);
+    if (fields[0] != layer || fields[1] != layers || fields[2] != n)
+      throw std::runtime_error("TP ranks executed different SFA groups");
+    if (fields[3] != metadata[3] || std::memcmp(payload, peer + 64, (n + total) * sizeof(int32_t)))
+      equal = false;
+  }
+  if (!equal) fallback_count.fetch_add(1, std::memory_order_relaxed);
+  return equal;
+}
+#endif
+
 SourceTable::SourceTable(int rows, int lanes) : rows(rows), lanes(lanes) {
   if (rows <= 0 || lanes <= 0 || int64_t(rows) * lanes >= INT32_MAX)
     throw std::invalid_argument("invalid host source table dimensions");
@@ -149,6 +258,11 @@ struct Arena::Impl {
   std::vector<Row> rows;
   std::vector<RingRange> ring_ranges;
   std::vector<RingQueue> ring_queues;
+#if LMC_HAS_SFA_TP_HCCL
+  std::shared_ptr<TpExchange> tp;
+  std::vector<TpRun> tp_runs;
+  bool local_batch_supported = true;
+#endif
   std::vector<uint8_t> valid;
   std::vector<DirectBatch> batches;
   int32_t device = 0;
@@ -260,6 +374,18 @@ Arena::Arena(int lanes, int width, int layers, int k, int pe, uintptr_t stage,
   impl = std::make_unique<Impl>(lanes, width, layers, k, pe, stage, ready, streams);
 }
 Arena::~Arena() = default;
+#if LMC_HAS_SFA_TP_HCCL
+void Arena::set_tp(std::shared_ptr<TpExchange> tp) {
+  auto &s = *impl;
+  if (s.tp || s.streams != 1 || s.stage || !tp || tp->width != s.max_width ||
+      tp->k != s.k_bytes || tp->pe != s.pe_bytes)
+    throw std::invalid_argument("incompatible TP ring arena");
+  const auto max_runs = 2 * s.max_lanes + tp->world - 1;
+  s.tp_runs.reserve(max_runs);
+  for (auto &batch : s.batches) batch.reserve(2 * max_runs);
+  s.tp = std::move(tp);
+}
+#endif
 int Arena::stream_id() const {
   int32_t id;
   check(aclrtStreamGetId(impl->dma[0], &id), "get DMA stream ID");
@@ -354,6 +480,10 @@ void Job::begin(uintptr_t stream, uintptr_t selected, int bytes, uintptr_t count
   }
   if (!slot_bytes) slot_bytes = slot_width;
   auto st = reinterpret_cast<aclrtStream>(stream);
+#if LMC_HAS_SFA_TP_HCCL
+  if (s.tp && (!ring || lanes > s.tp->lanes || width != s.tp->width))
+    throw std::invalid_argument("invalid TP ring geometry");
+#endif
   auto download = [&](void *dst, uintptr_t src, size_t n) {
     check(aclrtMemcpyAsync(dst, n, reinterpret_cast<void *>(src), n, ACL_MEMCPY_DEVICE_TO_HOST, st), "metadata D2H");
   };
@@ -377,10 +507,37 @@ void Job::run(int64_t notified_ns) {
   const int64_t start = diagnostics || pack_trace ? now_ns() : 0;
   auto counts = static_cast<const int32_t *>(s.counts.ptr);
   int active = 1;
+  size_t shard_bytes = 0;
+  bool exchange = false;
+#if LMC_HAS_SFA_TP_HCCL
+  if (s.tp) {
+    size_t total = 0;
+    auto &tp = *s.tp;
+    // The producer publishes this word even for empty and divergent plans.
+    // The wait is stream-ordered and does not block the CPU worker.
+    check(aclrtValueWait(tp.ready, 1, ACL_STREAM_WAIT_VALUE_GEQ, s.dma[0]), "wait TP indexer shard");
+    check(aclrtValueWrite(tp.ready, 0, 0, s.dma[0]), "consume TP indexer signal");
+    const auto ids = static_cast<const int32_t *>(s.ids.ptr);
+    exchange = tp.agree(ids, counts, lanes, source_table ? source_rows[0] : -1, layers, total);
+    if (exchange) {
+      if (!plan_tp_ring(s.rows, s.tp_runs, ids, counts, lanes, width, s.k_bytes, s.pe_bytes,
+                        tp.rank, tp.world, total, slot_counts[0]))
+        throw std::runtime_error("invalid TP circular KV header");
+      shard_bytes = ((total + tp.world - 1) / tp.world) * (s.k_bytes + s.pe_bytes);
+    } else {
+      // A different miss order would silently mix up KV. All ranks take the
+      // ordinary local ring path, including reloading the indexer in full.
+      static std::atomic_flag reported = ATOMIC_FLAG_INIT;
+      if (!reported.test_and_set())
+        std::fprintf(stderr, "SFA TP miss IDs differ across ranks; using local ring DMA for this group\n");
+    }
+  }
+#endif
   if (ring) {
-    if (!select_ring_rows(s.rows, s.ring_ranges, static_cast<const int32_t *>(s.ids.ptr), counts, lanes, width))
+    if (!exchange && !select_ring_rows(s.rows, s.ring_ranges, static_cast<const int32_t *>(s.ids.ptr),
+                                       counts, lanes, width))
       throw std::runtime_error("invalid circular KV DMA header or source token");
-    if (s.rows.empty() && !diagnostics) {
+    if (s.rows.empty() && !diagnostics && !shard_bytes) {
       // All consumers share these misses and wait for ready >= their layer.
       for (int q = 0; q < s.streams; ++q)
         check(aclrtValueWrite(s.ready_at(q), layers, 0, s.dma[q]), "publish empty ring group");
@@ -422,6 +579,14 @@ void Job::run(int64_t notified_ns) {
       trace->header.layer_begin = layer_begin;
       trace->header.pack_begin = now_ns();
     }
+#if LMC_HAS_SFA_TP_HCCL
+    if (exchange && (i == 0 || s.rows.empty())) {
+      // Indexer shard was produced by sfa_copy_tp. Empty senders still
+      // participate in all collectives when there are fewer rows than ranks.
+      packet = {s.rows.size() * (s.k_bytes + s.pe_bytes), static_cast<int>(s.rows.size()), 0};
+      if (trace) trace->header.packed = now_ns();
+    } else
+#endif
     if (s.stage) {
       packet = pack_team ? pack_team->pack(data, s.rows, tables, s.k_bytes, s.pe_bytes, nullptr, 0, trace)
                          : pack(data, s.rows, tables, s.k_bytes, s.pe_bytes);
@@ -438,9 +603,11 @@ void Job::run(int64_t notified_ns) {
       if (ring) {
         if (size_t(packet.rows) != s.rows.size())
           throw std::runtime_error("circular DMA encountered a missing source or an out-of-range destination");
-        for (int q = 0; q < active; ++q) {
-          const auto &runs = s.streams == 1 ? s.ring_ranges : s.ring_queues[q].ranges;
-          s.batches[base + q].prepare_ring(runs, s.rows.size(), data, dst_k[i], dst_pe[i], s.k_bytes, s.pe_bytes);
+        if (!exchange) {
+          for (int q = 0; q < active; ++q) {
+            const auto &runs = s.streams == 1 ? s.ring_ranges : s.ring_queues[q].ranges;
+            s.batches[base + q].prepare_ring(runs, s.rows.size(), data, dst_k[i], dst_pe[i], s.k_bytes, s.pe_bytes);
+          }
         }
       } else {
         auto &batch = s.batches[base];
@@ -451,6 +618,12 @@ void Job::run(int64_t notified_ns) {
         packet.bytes = batch.wire_rows * (s.k_bytes + s.pe_bytes);
       }
     }
+#if LMC_HAS_SFA_TP_HCCL
+    if (exchange) {
+      if (slot_counts[i] != slot_counts[0]) throw std::runtime_error("TP KV plane capacities differ");
+      tp_destinations(s.batches[i], s.tp_runs, s.tp->recv, dst_k[i], dst_pe[i], s.k_bytes, s.pe_bytes);
+    }
+#endif
     const int64_t packed = diagnostics ? now_ns() : 0;
     int64_t submit_ns = 0;
     size_t calls = 0;
@@ -465,6 +638,19 @@ void Job::run(int64_t notified_ns) {
       auto stream = s.dma[q];
       if (timing) check(aclrtRecordEvent(timing->begin[base + q].event, stream), "time H2D begin");
       const int64_t submit = diagnostics ? now_ns() : 0;
+#if LMC_HAS_SFA_TP_HCCL
+      if (exchange) {
+        if (i > 0 && packet.bytes) {
+          check(aclrtMemcpyAsync(s.tp->send, shard_bytes, data, packet.bytes,
+                                 ACL_MEMCPY_HOST_TO_DEVICE, stream), "TP packed H2D");
+          ++calls;
+        }
+        if (shard_bytes) {
+          s.tp->gather(shard_bytes, stream);
+          submit_direct<true>(s.batches[i], stream, s.device, s.local_batch_supported);
+        }
+      } else
+#endif
       if (!s.stage) {
         calls += submit_direct(s.batches[base + q], stream, s.device, s.batch_supported);
       } else if (packet.rows) {

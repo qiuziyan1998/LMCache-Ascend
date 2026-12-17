@@ -66,7 +66,7 @@ def host_dma_module(monkeypatch):
     return module
 
 
-@pytest.mark.parametrize("prefetch_type", [None, "2", "3"])
+@pytest.mark.parametrize("prefetch_type", [None, "2", "3", "4"])
 @pytest.mark.parametrize("setting", [None, "4"])
 def test_host_dma_pool_shares_helpers_and_obeys_rank_affinity(
     host_dma_module, monkeypatch, setting, prefetch_type

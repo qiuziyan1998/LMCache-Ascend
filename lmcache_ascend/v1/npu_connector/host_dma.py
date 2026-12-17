@@ -215,6 +215,51 @@ class HostDmaSourceTable:
         self.last_upload = stage
 
 
+class HostDmaTP:
+    """One local TP communicator and one layer's workspace for all graphs."""
+
+    def __init__(self, tp, lanes, width, k, pe, device):
+        import tempfile
+
+        from lmcache_ascend import c_ops
+
+        if not hasattr(c_ops, "HostDmaTP"):
+            raise RuntimeError(
+                "Type 4 requires LMCache-Ascend built with HCCL communicator config"
+            )
+        native = c_ops.HostDmaTP
+        self.rank, self.world = tp.rank_in_group, tp.world_size
+        self.width, self.sizes, self.lanes = width, (k, pe), lanes
+        size = native.mailbox_bytes(self.world, lanes, width)
+        # Only live IDs and counts go here. KV itself never enters this file.
+        # A double buffer lets a reader finish while the next group is arriving.
+        file = None
+        try:
+            offer = None
+            if self.rank == 0:
+                file = tempfile.NamedTemporaryFile(dir="/dev/shm", prefix="sfa-tp-")
+                file.truncate(size)
+                offer = (file.name, native.root())
+            path, root = tp.broadcast_object(offer, src=0)
+            self.box = torch.from_file(
+                path, shared=True, size=size, dtype=torch.uint8, device="cpu"
+            )
+            torch.distributed.barrier(group=tp.cpu_group)
+        finally:
+            if file is not None:
+                file.close()
+        packet_bytes = ((lanes * width + self.world - 1) // self.world) * (k + pe)
+        self.packets = torch.zeros(
+            (self.world + 1, packet_bytes), dtype=torch.uint8, device=device
+        )
+        self.send = self.packets[0]
+        self.ready = torch.zeros(8, dtype=torch.int64, device=device)
+        self.native = native(
+            self.rank, self.world, lanes, width, k, pe, root,
+            self.box, self.packets, self.ready,
+        )
+
+
 class HostDmaPool:
     """Reuse packing arenas across groups ordered on the worker's graph-side FIFO."""
 
@@ -224,6 +269,7 @@ class HostDmaPool:
         if dma_streams not in (1, 2, 4, 8) or (dma_streams != 1 and not ring):
             raise ValueError("Only ring DMA supports multiple streams (1, 2, 4 or 8)")
         self.dma_streams = dma_streams
+        self.tp = None
         available = (
             len(os.sched_getaffinity(0))
             if hasattr(os, "sched_getaffinity")
@@ -234,7 +280,7 @@ class HostDmaPool:
         # Typed DMA uses the same participation rule as an explicit thread count.
         self.size_adaptive = (
             "VLLM_ASCEND_SFA_HOST_PACK_THREADS" not in os.environ
-            and os.getenv("VLLM_ASCEND_SFA_PREFETCH_TYPE") not in ("2", "3")
+            and os.getenv("VLLM_ASCEND_SFA_PREFETCH_TYPE") not in ("2", "3", "4")
         )
         self.pack_team = None
         self.pack_trace = None
@@ -267,6 +313,11 @@ class HostDmaPool:
         self.source_tables.clear()
         self.stream = None
         self.pack_team = None
+
+    def enable_tp(self, tp, lanes, width, k, pe, device):
+        if not self.ring or self.dma_streams != 1 or self.arenas or self.tp:
+            raise ValueError("TP exchange needs a fresh ring pool with one DMA stream")
+        self.tp = HostDmaTP(tp, lanes, width, k, pe, device)
 
     def register_sources(self, capacity, entries):
         table = self.source_tables.get(capacity)
@@ -321,6 +372,11 @@ class HostDmaPool:
         device = k.device
         sizes = tuple(t.shape[2] * t.shape[3] * t.element_size() for t in (k, pe))
         lanes = edges[0].transfer.request_capacity
+        if self.tp is not None and (
+            not direct or lanes > self.tp.lanes or self.tp.width != width
+            or self.tp.sizes != sizes or self.tp.send.device != device
+        ):
+            raise ValueError("TP ring payload exceeds its startup allocation")
         table = self.source_tables.get(lanes)
         host_sources = table is not None and table.native is not None
         if width <= 0 or any(n <= 0 or n % 32 for n in sizes):
@@ -375,6 +431,8 @@ class HostDmaPool:
             words = torch.empty(1 if streams == 1 else 8 * streams, dtype=torch.int64, device=device)
             args = (capacity, width, layer_capacity, *sizes, stage, words)
             arena = c_ops.HostDmaArena(*args) if streams == 1 else c_ops.HostDmaArena(*args, streams)
+            if self.tp is not None:
+                arena.set_tp(self.tp.native)
             self.arenas[key] = (stage, words, arena)
         team = None if single_thread_pack else self.pack_team
         group = HostDmaGroup(
@@ -387,6 +445,7 @@ class HostDmaPool:
             direct,
             table if host_sources else None,
         )
+        group.tp = self.tp
         if self.pack_trace is not None:
             layer_ids = (
                 [table.layer_ids[table.row_by_transfer[id(e.transfer)]] for e in edges]

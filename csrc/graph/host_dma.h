@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <mutex>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -11,6 +13,31 @@ namespace lmc::host_dma {
 class Job;
 class PackTeam;
 class PackTraceFile;
+#if LMC_HAS_SFA_TP_HCCL
+// One ordered exchange per TP group. All captured shapes and layers share
+// one send packet, one receive buffer and one double-buffered CPU mailbox.
+class TpExchange {
+public:
+  static std::string root();
+  static size_t mailbox_bytes(int world, int lanes, int width);
+  TpExchange(int rank, int world, int lanes, int width, int k, int pe, const std::string &root,
+             uintptr_t mailbox, uintptr_t data, uintptr_t ready, uintptr_t stream);
+  ~TpExchange();
+  TpExchange(const TpExchange &) = delete;
+  const int rank, world, lanes, width, k, pe;
+  uint8_t *const send;
+  uint8_t *const recv;
+  void *const ready;
+  bool agree(const int32_t *ids, const int32_t *headers, int n, int layer, int layers, size_t &total);
+  void gather(size_t bytes, void *stream);
+  uint64_t fallback_groups() const { return fallback_count.load(std::memory_order_relaxed); }
+private:
+  void *comm = nullptr;
+  uint8_t *const mailbox;
+  std::atomic<uint64_t> sequence{0};
+  std::atomic<uint64_t> fallback_count{0};
+};
+#endif
 // A binding is published on the root stream, before that replay forks. Jobs
 // read CPU descriptor addresses directly and retain a snapshot while packing.
 class SourceTable : public std::enable_shared_from_this<SourceTable> {
@@ -35,6 +62,9 @@ public:
   ~Arena();
   int stream_id() const;
   std::vector<int> stream_ids() const;
+#if LMC_HAS_SFA_TP_HCCL
+  void set_tp(std::shared_ptr<TpExchange> tp);
+#endif
   Arena(const Arena &) = delete;
   Arena &operator=(const Arena &) = delete;
 private:

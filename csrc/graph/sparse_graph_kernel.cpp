@@ -24,7 +24,7 @@ __aicore__ inline void clean_invalidate_range(__gm__ int32_t *ptr, int32_t first
 
 template <typename Index, typename Slot> class SparseGraphCopy {
 public:
-  template <bool Sharded, bool Planned = false>
+  template <bool Sharded, bool Planned = false, bool TpPacket = false>
   __aicore__ inline void Run(
       GM_ADDR k, GM_ADDR pe, GM_ADDR slots, GM_ADDR selected, GM_ADDR counts,
       GM_ADDR ptrs, GM_ADDR limits, int32_t chunk_size,
@@ -54,7 +54,12 @@ public:
           first_row < 0 || last_row >= requests || first_row > last_row) return;
       length = stop - offset;
     } else {
+      if constexpr (TpPacket) {
+        // A capture reuses both tables at stable addresses across replays.
+        clean_invalidate_range(limit, 0, requests - 1);
+      }
       for (int32_t row = 0; row < requests; ++row) {
+        if constexpr (TpPacket) clean_invalidate_line(count + static_cast<int64_t>(row) * count_stride);
         length += lmc::active_sparse_rows(count[static_cast<int64_t>(row) * count_stride], limit[row], row_width);
       }
       if (Sharded) {
@@ -64,6 +69,9 @@ public:
         length = per_piece + (piece < extra ? 1 : 0);
       }
     }
+    // Each TP sender owns exactly one balanced slice. Its K plane is
+    // followed by its live PE plane, with any padding at the end.
+    if constexpr (TpPacket) pe = k + static_cast<int64_t>(length) * k_bytes;
     const int32_t quotient = length / cores;
     const int32_t remainder = length % cores;
     const int32_t begin = offset + core * quotient + (core < remainder ? core : remainder);
@@ -97,7 +105,7 @@ public:
       for (int32_t column = first; column < last; ++column) {
         const int32_t packed = row * row_width + column;
         const int64_t token = static_cast<int64_t>(index[packed]);
-        const int64_t destination = static_cast<int64_t>(slot[packed]);
+        const int64_t destination = TpPacket ? prefix + column - offset : static_cast<int64_t>(slot[packed]);
         // Bounds are decided from this replay's top-k/limits on device. Check
         // BEFORE division or dereferencing any source allocation.
         if (token < 0 || token >= limit[row] || destination < 0 ||
@@ -226,6 +234,12 @@ PIECE_KERNEL(sfa_copy_piece_i32_s64, int32_t, int64_t)
 PIECE_KERNEL(sfa_copy_piece_i64_s32, int64_t, int32_t)
 PIECE_KERNEL(sfa_copy_piece_i64_s64, int64_t, int64_t)
 
+extern "C" __global__ __aicore__ void sfa_copy_tp(GRAPH_ARGS, int32_t rank, int32_t world) {
+  KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
+  SparseGraphCopy<int32_t, int32_t> copy;
+  copy.Run<true, false, true>(GRAPH_VALUES, rank, world);
+}
+
 #define PLANNED_KERNEL(NAME, INDEX, SLOT) \
     extern "C" __global__ __aicore__ void NAME(GRAPH_ARGS, int32_t piece, GM_ADDR plan) { \
       KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY); \
@@ -269,7 +283,11 @@ void launch_sparse_graph_piece(
     uint8_t *counts, uint8_t *ptrs, uint8_t *limits,
     int32_t chunk_size, int32_t chunks_per_request, int32_t requests,
     int32_t row_width, int32_t count_stride, int32_t k_bytes,
-    int32_t pe_bytes, int64_t destination_slots, int32_t piece, int32_t pieces, uint8_t *plan) {
+    int32_t pe_bytes, int64_t destination_slots, int32_t piece, int32_t pieces, uint8_t *plan, bool tp_packet) {
+  if (tp_packet) {
+    sfa_copy_tp<<<cores, nullptr, stream>>>(GRAPH_VALUES, piece, pieces);
+    return;
+  }
   if (plan != nullptr) {
     if (selected_int64 && slots_int64) {
       sfa_copy_planned_piece_i64_s64<<<cores, nullptr, stream>>>(GRAPH_VALUES, piece, plan);

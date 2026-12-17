@@ -253,6 +253,35 @@ PYBIND11_MODULE(c_ops, m) {
   using lmc::host_dma::PackTeam;
   using lmc::host_dma::PackTraceFile;
   using lmc::host_dma::SourceTable;
+#if LMC_HAS_SFA_TP_HCCL
+  using lmc::host_dma::TpExchange;
+  py::class_<TpExchange, std::shared_ptr<TpExchange>>(m, "HostDmaTP")
+      .def_static("root", []() { return py::bytes(TpExchange::root()); })
+      .def_static("mailbox_bytes", &TpExchange::mailbox_bytes)
+      .def_property_readonly("fallback_groups", &TpExchange::fallback_groups)
+      .def(py::init([](int rank, int world, int n, int width, int k, int pe, const py::bytes &root,
+                       torch::Tensor box, torch::Tensor packets, torch::Tensor flag) {
+        const auto bytes = TpExchange::mailbox_bytes(world, n, width);
+        TORCH_CHECK(box.device().is_cpu() && box.scalar_type() == at::kByte && box.is_contiguous() &&
+                    size_t(box.numel()) == bytes && k > 0 && pe > 0 && k <= 16384 && pe <= 16384 &&
+                    k % 64 == 0 && pe % 64 == 0 && rank >= 0 && rank < world,
+                    "invalid TP KV buffer dimensions");
+        const int64_t stride = ((int64_t(n) * width + world - 1) / world) * (k + pe);
+        TORCH_CHECK(packets.device().is_privateuseone() && packets.scalar_type() == at::kByte &&
+                    packets.is_contiguous() && packets.numel() == (world + 1) * stride &&
+                    flag.device() == packets.device() && flag.scalar_type() == at::kLong && flag.numel() >= 1,
+                    "invalid TP exchange storage");
+        const c10::OptionalDeviceGuard guard(device_of(packets));
+        const std::string info = root;
+        auto stream = c10_npu::getCurrentNPUStream().stream();
+        auto b = reinterpret_cast<uintptr_t>(box.data_ptr());
+        auto p = reinterpret_cast<uintptr_t>(packets.data_ptr());
+        auto f = reinterpret_cast<uintptr_t>(flag.data_ptr());
+        py::gil_scoped_release release;
+        return std::make_shared<TpExchange>(rank, world, n, width, k, pe, info, b, p, f,
+                                            reinterpret_cast<uintptr_t>(stream));
+      }), py::keep_alive<1, 9>(), py::keep_alive<1, 10>(), py::keep_alive<1, 11>());
+#endif
   py::class_<SourceTable, std::shared_ptr<SourceTable>>(m, "HostDmaSourceTable")
       .def(py::init<int, int>())
       .def("publish", [](SourceTable &table, const torch::Tensor &values) {
@@ -289,6 +318,9 @@ PYBIND11_MODULE(c_ops, m) {
       }), py::arg("lanes"), py::arg("width"), py::arg("layers"), py::arg("k_bytes"), py::arg("pe_bytes"),
           py::arg("stage"), py::arg("words"), py::arg("streams") = 1, py::keep_alive<1, 7>(), py::keep_alive<1, 8>())
       .def("stream_id", &Arena::stream_id)
+#if LMC_HAS_SFA_TP_HCCL
+      .def("set_tp", &Arena::set_tp, py::keep_alive<1, 2>())
+#endif
       .def("stream_ids", &Arena::stream_ids);
   py::class_<Job>(m, "HostDmaJob")
       .def(py::init<std::shared_ptr<Arena>, int, int, int, bool, std::shared_ptr<PackTeam>>(),
@@ -562,7 +594,8 @@ PYBIND11_MODULE(c_ops, m) {
         py::arg("destination_state"), py::arg("slots"), py::arg("selected"),
         py::arg("counts"), py::arg("ptrs"), py::arg("limits"), py::arg("chunk_size"),
         py::arg("max_aiv_cores") = 0, py::arg("pieces") = 1, py::arg("gate_word") = py::none(),
-        py::arg("admission") = py::none(), py::arg("copy_plan") = py::none());
+        py::arg("admission") = py::none(), py::arg("copy_plan") = py::none(),
+        py::arg("tp_packet") = py::none(), py::arg("tp_rank") = -1, py::arg("tp_ready") = py::none());
   m.def("publish_sparse_copy_plan", &publish_sparse_copy_plan, py::arg("counts"), py::arg("dense_counts"),
         py::arg("limits"), py::arg("plan"), py::arg("row_width"), py::arg("pieces"), py::arg("max_aiv_cores"));
   m.def("set_sparse_graph_prefetch_allowed", &set_sparse_graph_prefetch_allowed,

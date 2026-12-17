@@ -286,7 +286,9 @@ void sparse_graph_kv_transfer(
     int64_t max_aiv_cores = 0, int64_t pieces = 1,
     const c10::optional<torch::Tensor> &gate_word = c10::nullopt,
     const std::shared_ptr<SparsePrefetchGate> &admission = nullptr,
-    const c10::optional<torch::Tensor> &copy_plan = c10::nullopt);
+    const c10::optional<torch::Tensor> &copy_plan = c10::nullopt,
+    const c10::optional<torch::Tensor> &tp_packet = c10::nullopt, int64_t tp_rank = -1,
+    const c10::optional<torch::Tensor> &tp_ready = c10::nullopt);
 void publish_sparse_copy_plan(const torch::Tensor &counts, torch::Tensor &dense_counts,
                               const torch::Tensor &limits, torch::Tensor &plan,
                               int64_t row_width, int64_t pieces, int64_t max_aiv_cores);

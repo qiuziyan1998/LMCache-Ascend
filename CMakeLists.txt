@@ -106,6 +106,17 @@ else()
         return 0;
       }
     ]] LMC_HAS_SFA_BATCH_DMA)
+    check_cxx_source_compiles([[
+      #include <hccl/hccl.h>
+      int main() {
+        HcclCommConfig config{};
+        config.hcclOpExpansionMode = 1;
+        (void)sizeof(&HcclCommConfigInit);
+        (void)sizeof(&HcclCommInitRootInfoConfig);
+        (void)sizeof(&HcclAllGather);
+        return 0;
+      }
+    ]] LMC_HAS_SFA_TP_HCCL)
     cmake_pop_check_state()
     if(LMC_HAS_SFA_STREAM_VALUES)
       if(LMC_HAS_HOST_FUNC)
@@ -113,6 +124,10 @@ else()
         target_sources(c_ops PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/csrc/graph/host_dma_pack_team.cpp)
         target_link_libraries(c_ops PRIVATE Threads::Threads)
         target_compile_definitions(c_ops PRIVATE LMC_HAS_SFA_HOST_DMA=1)
+        if(LMC_HAS_SFA_TP_HCCL)
+          target_compile_definitions(c_ops PRIVATE LMC_HAS_SFA_TP_HCCL=1)
+          target_link_libraries(c_ops PRIVATE hccl)
+        endif()
         if(LMC_HAS_SFA_BATCH_DMA)
           target_compile_definitions(c_ops PRIVATE LMC_HAS_SFA_BATCH_DMA=1)
         endif()

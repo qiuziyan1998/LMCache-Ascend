@@ -909,7 +909,9 @@ void sparse_graph_kv_transfer(
     torch::Tensor &slots, torch::Tensor &selected, torch::Tensor &counts,
     torch::Tensor &ptrs, torch::Tensor &limits, int64_t chunk_size, int64_t max_aiv_cores,
     int64_t pieces, const c10::optional<torch::Tensor> &gate_word,
-    const std::shared_ptr<SparsePrefetchGate> &admission, const c10::optional<torch::Tensor> &copy_plan) {
+    const std::shared_ptr<SparsePrefetchGate> &admission, const c10::optional<torch::Tensor> &copy_plan,
+    const c10::optional<torch::Tensor> &tp_packet, int64_t tp_rank,
+    const c10::optional<torch::Tensor> &tp_ready) {
   // Host metadata checks run at eager warmup/capture only, never on replay.
   TORCH_CHECK(selected.dim() == 2 && selected.is_contiguous(),
               "Graph selected tokens must be a contiguous matrix");
@@ -973,7 +975,28 @@ void sparse_graph_kv_transfer(
     check_copy_plan(*copy_plan, selected.device(), requests, pieces);
     plan_ptr = static_cast<uint8_t *>(copy_plan->data_ptr());
   }
-  const uint32_t cores = sparse_copy_cores(selected.numel(), pieces, admission != nullptr, max_aiv_cores);
+  uint8_t *packet = nullptr;
+  void *ready = nullptr;
+  const int64_t shard_rows = (selected.numel() + pieces - 1) / pieces;
+  if (tp_packet) {
+#if LMC_HAS_SFA_TP_HCCL
+    TORCH_CHECK(tp_ready && tp_ready->device() == selected.device() &&
+                tp_ready->scalar_type() == at::kLong && tp_ready->numel() >= 1,
+                "missing TP transfer signal");
+    ready = tp_ready->data_ptr();
+    TORCH_CHECK(!admission && !gate_word && !copy_plan && selected.scalar_type() == at::kInt &&
+                tp_rank >= 0 && tp_rank < pieces && pieces > 1 &&
+                tp_packet->device() == selected.device() && tp_packet->scalar_type() == at::kByte &&
+                tp_packet->is_contiguous() && tp_packet->numel() >= shard_rows * (k_bytes + pe_bytes),
+                "invalid indexer TP packet");
+    packet = tp_packet->data_ptr<uint8_t>();
+#else
+    TORCH_CHECK(false, "rebuild with HCCL for TP transfers");
+#endif
+  } else {
+    TORCH_CHECK(tp_rank == -1, "TP transfer needs a packet");
+  }
+  const uint32_t cores = sparse_copy_cores(selected.numel(), pieces, admission != nullptr || packet, max_aiv_cores);
   aclrtStream stream = c10_npu::getCurrentNPUStream().stream();
   auto *slot_ptr = static_cast<uint8_t *>(slots.data_ptr());
   auto *selected_ptr = static_cast<uint8_t *>(selected.data_ptr());
@@ -990,6 +1013,16 @@ void sparse_graph_kv_transfer(
   at_npu::native::OpCommand cmd;
   cmd.Name("sparse_graph_kv_transfer");
   cmd.SetCustomHandler([=]() -> int {
+#if LMC_HAS_SFA_TP_HCCL
+    if (packet) {
+      lmc::launch_sparse_graph_piece(
+          cores, stream, false, false, packet, packet, slot_ptr, selected_ptr, counts_ptr, ptr_table, limit_ptr,
+          static_cast<int32_t>(chunk_size), chunks_per_request, static_cast<int32_t>(requests), row_width,
+          count_stride, static_cast<int32_t>(k_bytes), static_cast<int32_t>(pe_bytes), shard_rows,
+          static_cast<int32_t>(tp_rank), static_cast<int32_t>(pieces), nullptr, true);
+      return aclrtValueWrite(ready, 1, 0, stream);
+    }
+#endif
     return lmc::submit_sparse_graph_pieces(stream, gate, static_cast<int32_t>(pieces), [&](int32_t piece) {
       lmc::launch_sparse_graph_piece(
           cores, stream, index64, slot64, state.vllm_k_ptr, state.vllm_v_ptr,

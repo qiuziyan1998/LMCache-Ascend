@@ -311,6 +311,18 @@ class SparseGraphTransfer:
             **({"copy_plan": copy_plan} if copy_plan is not None else {}),
         )
 
+    def load_tp_shard(self, payload, tp, cores):
+        """Send only the live TP slice to the all-gather input."""
+        from lmcache_ascend import c_ops
+
+        selected, counts, slots = payload
+        self.device_source_read = True
+        c_ops.sparse_graph_kv_transfer(
+            self.state, slots, selected, counts, self.ptrs, self.valid_tokens,
+            self.chunk_size, cores, tp.world, None, None, None,
+            tp.send, tp.rank, tp.ready,
+        )
+
     def allocate_copy_plan(self, pieces: int) -> torch.Tensor:
         # One prefix per request and four int32 fields per slice. The graph
         # owns this allocation until every consumer of its indexer has joined.

@@ -9,7 +9,7 @@ using aclError = int;
 constexpr int ACL_SUCCESS = 0, ACL_STREAM_WAIT_VALUE_EQ = 1;
 constexpr int ACL_STREAM_WAIT_VALUE_GEQ = 0;
 constexpr int ACL_EVENT_TIME_LINE = 8;
-enum aclrtMemcpyKind { ACL_MEMCPY_HOST_TO_DEVICE, ACL_MEMCPY_DEVICE_TO_HOST };
+enum aclrtMemcpyKind { ACL_MEMCPY_HOST_TO_DEVICE, ACL_MEMCPY_DEVICE_TO_HOST, ACL_MEMCPY_DEVICE_TO_DEVICE };
 int aclrtMallocHost(void **, size_t);
 int aclrtFreeHost(void *);
 int aclrtGetCurrentContext(void **);
@@ -24,6 +24,7 @@ int aclrtMemcpyBatchAsync(void **, size_t *, void **, size_t *, size_t, aclrtMem
 int aclrtSetCurrentContext(void *);
 int aclrtCreateStream(void **);
 int aclrtDestroyStream(void *);
+int aclrtSynchronizeStream(void *);
 int aclrtStreamGetId(void *, int32_t *);
 int aclrtValueWait(void *, uint64_t, uint32_t, void *);
 int aclrtValueWrite(void *, uint64_t, uint32_t, void *);
